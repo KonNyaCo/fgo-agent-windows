@@ -1,0 +1,30 @@
+# Overlay for the Windows fgo-agent desktop queue runner.
+# Enable the same DeepSeek account sign-in + model provider that the GUI uses,
+# so the headless queue runs on DS4.1flash (deepseek-account / deepseek-flash).
+# Example paths below: replace C:/path/to/fgo-agent with your checkout path.
+- id: credentials
+  disabled: false
+- id: authorization
+  disabled: false
+- id: deepseek-account
+  disabled: false
+- id: agent-default-model
+  config:
+    provider: deepseek-account
+    model: deepseek-flash
+    # Navigation was ~2/3 model thinking (157.8s of ~241s in the first live task).
+    # DS4.1flash supports off/low/high/max; low keeps reasoning but cuts per-step latency.
+    reasoningEffort: low
+
+- insert:
+    - id: mcp-fgo
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: fgo
+        transport: stdio
+        command: 'C:/path/to/fgo-agent/.venv/Scripts/python.exe'
+        args:
+          - 'C:/path/to/fgo-agent/scripts/fgo_mcp_win.py'
+        cwd: 'C:/path/to/fgo-agent'
+        startupTimeoutMs: 60000
+        toolCallTimeoutMs: 300000

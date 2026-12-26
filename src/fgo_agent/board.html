@@ -1,0 +1,756 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>迦勒底终端 __APP_VERSION__</title>
+<style>
+  /* Modelled on FGO's own JP menus (support select, party, quest lists): light sky-blue screens
+     with a faint lattice, a pale band with the screen title on the right, white "back" button,
+     gold Rank Up plates, white-to-pale-blue cards with a rim, bright blue square buttons. */
+  :root {
+    --ink: #10213f; --ink2: #2a4472; --muted: #5d7398; --rim: #7ec2f2; --rim2: #b9dcf7;
+    --sky: #2f8fe0; --sky2: #1b6fc4; --gold1: #fff1c7; --gold2: #d9b467; --gold3: #b8893a;
+    --red: #e5484d; --green: #2f9a58;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; color: var(--ink); font: 14px/1.45 "Noto Sans JP", system-ui, sans-serif; min-height: 100vh;
+    background:
+      repeating-linear-gradient(45deg, rgba(255,255,255,.12) 0 1px, transparent 1px 34px),
+      repeating-linear-gradient(-45deg, rgba(255,255,255,.12) 0 1px, transparent 1px 34px),
+      radial-gradient(900px 500px at 80% 0%, rgba(255,255,255,.75), transparent 65%),
+      linear-gradient(180deg, #bfe3ff 0%, #8ccaf6 40%, #5eaee9 100%);
+    background-attachment: fixed;
+  }
+  .num { font-family: "Times New Roman", "Noto Serif", serif; font-weight: 700; font-style: italic; }
+
+  /* ---- top band: back button left, screen title right ---- */
+  header { position: sticky; top: 0; z-index: 5; }
+  .band { display: flex; align-items: center; gap: 14px; padding: 8px 16px; flex-wrap: wrap;
+          background: linear-gradient(180deg, rgba(120, 190, 245, .95), rgba(160, 212, 250, .85)); box-shadow: 0 1px 0 rgba(255,255,255,.7), 0 3px 10px rgba(30, 90, 160, .25); }
+  .back { display: inline-flex; align-items: center; gap: 10px; height: 40px; padding: 0 22px 0 8px; border-radius: 6px; text-decoration: none;
+          color: var(--ink); font-weight: 900; font-size: 16px; background: linear-gradient(180deg, #ffffff, #e3e8ee);
+          border: 2px solid #2b3f63; box-shadow: inset 0 -3px 0 rgba(43, 63, 99, .18), 0 2px 4px rgba(0,0,0,.25); }
+  .back::before { content: ""; width: 14px; height: 14px; transform: rotate(45deg); background: #2b3f63; box-shadow: 0 0 0 3px #fff, 0 0 0 4px #2b3f63; margin: 0 4px; }
+  .master { display: flex; align-items: baseline; gap: 6px; color: var(--ink2); font-weight: 700; }
+  .master .num { font-size: 26px; color: var(--ink); }
+  .res { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .pill { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px 0 2px; border-radius: 13px; font-weight: 700; font-size: 13px;
+          background: rgba(16, 33, 63, .78); color: #fff; white-space: nowrap; }
+  .pill img { width: 22px; height: 22px; }
+  .title { margin-left: auto; text-align: right; line-height: 1; }
+  .title h1 { margin: 0; font: 900 30px/1 "Noto Serif", Georgia, serif; font-style: italic; color: #fff; letter-spacing: .02em;
+              text-shadow: 0 0 2px #2b5f9f, 0 2px 0 #3c78bf, 0 0 12px rgba(30, 90, 170, .45); }
+  .title .en { display: block; margin-top: 2px; font-size: 11px; letter-spacing: .55em; color: rgba(255,255,255,.9); text-shadow: 0 1px 2px rgba(30, 80, 150, .6); }
+  .synced { color: var(--ink2); font-size: 12px; }
+
+  /* ---- tab strip like the class filter row ---- */
+  nav { display: flex; gap: 6px; padding: 6px 16px; overflow-x: auto; background: linear-gradient(180deg, #1a2f57, #24406f); box-shadow: 0 2px 6px rgba(0,0,0,.25); }
+  nav button { position: relative; flex: none; border: 1px solid #9fd7ff; border-radius: 4px; padding: 6px 16px; cursor: pointer;
+               font: 700 13px "Noto Sans JP", sans-serif; color: #fff; background: linear-gradient(180deg, #3d9cec, #1f6fc6);
+               box-shadow: inset 0 1px 0 rgba(255,255,255,.35); }
+  nav button.on { color: var(--ink); background: linear-gradient(180deg, #ffffff, #cfe9ff); border-color: #fff; box-shadow: 0 0 10px rgba(140, 210, 255, .9); }
+  nav .count { position: absolute; top: -7px; right: -6px; display: grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px;
+               border-radius: 10px; background: #e8582d; color: #fff; font-size: 11px; border: 2px solid #fff; }
+  nav .count:empty { display: none; }
+
+  /* ---- buttons ---- */
+  button { font: 700 13px "Noto Sans JP", sans-serif; cursor: pointer; white-space: nowrap; }
+  .go { padding: 8px 26px; border-radius: 999px; color: var(--ink); background: linear-gradient(180deg, #ffffff, #e6eef6);
+        border: 3px solid #2a8be0; box-shadow: 0 0 0 2px #fff, 0 0 0 3px #7ec2f2, 0 3px 6px rgba(0,0,0,.25); font-size: 15px; font-weight: 900; }
+  .sq { padding: 5px 12px; border-radius: 4px; color: #fff; background: linear-gradient(180deg, #4aa8f0, #1f72c8); border: 1px solid #bfe3ff;
+        box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 1px 2px rgba(0,0,0,.25); }
+  .sq.light { color: var(--ink); background: linear-gradient(180deg, #ffffff, #dbe8f5); border-color: #7e9cc4; }
+  .sq.red { background: linear-gradient(180deg, #ff7a6e, #d23b30); border-color: #ffd0cc; }
+  button:disabled { filter: grayscale(.8) opacity(.5); cursor: default; }
+
+  main { padding: 16px; max-width: 1280px; margin: 0 auto; }
+  section { display: none; } section.on { display: block; }
+
+  /* ---- white panels with a blue rim and a dark header bar ---- */
+  .panel { background: linear-gradient(180deg, rgba(255,255,255,.96), rgba(232, 244, 255, .94)); border-radius: 6px; margin-bottom: 14px; overflow: hidden;
+           border: 2px solid #fff; box-shadow: 0 0 0 1px var(--rim), 0 4px 12px rgba(30, 90, 160, .25); }
+  .head { display: flex; align-items: center; gap: 10px; padding: 6px 14px; background: linear-gradient(180deg, #1a2f57, #2a4a80); color: #fff; font-weight: 700; }
+  .head .en { font-size: 10px; letter-spacing: .4em; color: #9fd0ff; }
+  .head .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  .body { padding: 12px 14px; }
+  .note { color: var(--muted); font-size: 12px; margin: 0 0 10px; }
+
+  .filters { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+
+  /* ---- quest plates (Rank Up gold, Interlude blue) ---- */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 10px; }
+  .plate { position: relative; display: flex; gap: 12px; align-items: center; padding: 8px 12px 8px 8px; border-radius: 6px; cursor: pointer;
+           border: 2px solid #fff6dc; box-shadow: 0 0 0 1px var(--gold3), 0 2px 5px rgba(0,0,0,.25);
+           background: repeating-linear-gradient(115deg, rgba(255,255,255,.18) 0 2px, transparent 2px 9px), linear-gradient(90deg, var(--gold1), var(--gold2) 70%, var(--gold3)); }
+  .plate.interlude { border-color: #eef7ff; box-shadow: 0 0 0 1px #3f7fc6, 0 2px 5px rgba(0,0,0,.25);
+                     background: repeating-linear-gradient(115deg, rgba(255,255,255,.2) 0 2px, transparent 2px 9px), linear-gradient(90deg, #f2f9ff, #a9d4f8 70%, #6aa9e6); }
+  .plate:hover { filter: brightness(1.04); }
+  .plate.sel { box-shadow: 0 0 0 3px #2a8be0, 0 0 14px rgba(42, 139, 224, .9); }
+  .plate.sel::after { content: "✓"; position: absolute; right: 10px; top: 6px; width: 22px; height: 22px; border-radius: 11px; display: grid; place-items: center;
+                      color: #fff; background: #2a8be0; font-weight: 900; font-size: 13px; }
+  .plate.locked { cursor: default; filter: saturate(.25) brightness(.97); }
+  .face { position: relative; width: 60px; height: 60px; flex: none; }
+  .face img.f { width: 60px; height: 60px; display: block; object-fit: cover; border-radius: 4px; border: 2px solid #fff; box-shadow: 0 0 0 1px #8a6a2a; background: #dfe9f5; }
+  .face img.c { position: absolute; left: -6px; top: -6px; width: 24px; height: 24px; filter: drop-shadow(0 1px 1px rgba(0,0,0,.5)); }
+  .face .fav { position: absolute; right: -5px; bottom: -6px; color: #ffc928; font-size: 17px; text-shadow: 0 0 2px #7a5200, 0 0 2px #7a5200; }
+  .info { min-width: 0; flex: 1; }
+  .qt { font-weight: 900; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qsub { font-size: 10px; letter-spacing: .38em; color: rgba(16, 33, 63, .6); text-transform: uppercase; margin: 1px 0 4px; }
+  .jp { font-size: 11px; color: rgba(16, 33, 63, .65); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .apbar { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 16px 0 10px; color: #fff; font-weight: 700;
+           background: linear-gradient(90deg, #3a3326, #5b5140); clip-path: polygon(0 0, 100% 0, calc(100% - 10px) 100%, 0 100%); }
+  .plate.interlude .apbar { background: linear-gradient(90deg, #1f3a66, #34588e); }
+  .apbar .num { font-size: 17px; }
+  .apbar small { font-size: 11px; opacity: .85; }
+  .parts { font-size: 12px; color: rgba(16, 33, 63, .7); margin-left: 6px; }
+  .cond { margin-top: 4px; display: inline-block; padding: 1px 8px; border-radius: 3px; font-size: 12px; font-weight: 700; color: #fff; background: rgba(120, 60, 20, .8); }
+  details > summary { cursor: pointer; list-style: none; padding: 7px 4px; color: var(--ink2); font-weight: 700; }
+  details > summary::before { content: "▶"; display: inline-block; margin-right: 8px; font-size: 10px; transition: .15s; }
+  details[open] > summary::before { transform: rotate(90deg); }
+  details .grid { margin: 4px 0 12px; }
+  .badge { display: inline-grid; place-items: center; min-width: 22px; height: 18px; padding: 0 6px; border-radius: 9px; background: var(--ink2); color: #fff; font-size: 11px; margin-left: 6px; }
+
+  /* ---- materials (inventory-style tiles) ---- */
+  .mats { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; }
+  .mrow { display: flex; gap: 8px; align-items: center; padding: 5px 8px 5px 5px; border-radius: 5px; background: linear-gradient(90deg, #ffffff, #e2f0fd);
+          border: 1px solid var(--rim2); }
+  .mrow img { width: 40px; height: 40px; flex: none; }
+  .mrow .nm { font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mrow .x { color: var(--red); font-size: 16px; }
+  .mrow .x small { color: var(--muted); font-size: 11px; font-style: normal; font-weight: 400; margin-left: 4px; }
+  .mrow .sq { margin-left: auto; padding: 3px 10px; font-size: 12px; }
+  .svt { display: flex; gap: 12px; padding: 10px 0; border-top: 1px solid var(--rim2); }
+  .svt:first-child { border-top: 0; }
+  .lv { color: var(--muted); font-size: 12px; margin: 2px 0 6px; }
+  .lv b { color: var(--ink); } .lv i { color: var(--sky2); font-style: normal; font-weight: 700; }
+  .icons { display: flex; gap: 6px; flex-wrap: wrap; }
+  .ic { position: relative; width: 46px; }
+  .ic img { width: 46px; height: 46px; display: block; }
+  .ic span { position: absolute; right: 0; bottom: 0; font-size: 10px; font-weight: 900; padding: 0 3px; border-radius: 3px; color: #fff; background: rgba(16, 33, 63, .85); }
+  .ic.short span { background: rgba(200, 50, 50, .9); }
+  .ready { display: inline-block; padding: 0 8px; height: 18px; line-height: 18px; border-radius: 3px; font-size: 11px; font-weight: 700; color: #fff; background: var(--green); vertical-align: 2px; }
+  .ready.no { background: #c0473f; }
+
+  /* ---- story ---- */
+  .war { display: flex; gap: 14px; align-items: center; padding: 10px 14px; }
+  .war img { height: 56px; flex: none; }
+  .war h3 { margin: 0 0 2px; font-size: 15px; }
+  .meta { display: flex; gap: 8px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+  .qlist { padding: 0 14px 12px; color: var(--ink2); font-size: 12px; columns: 2 320px; }
+
+  /* ---- orders ---- */
+  .task { display: flex; gap: 10px; align-items: center; padding: 8px 0; border-top: 1px solid var(--rim2); }
+  .task:first-child { border-top: 0; }
+  .st { padding: 0 9px; height: 20px; line-height: 20px; border-radius: 10px; font-size: 11px; font-weight: 700; color: #fff; background: #7d93b5; }
+  .st.running { background: var(--sky); animation: pulse 1.6s infinite; } .st.done { background: var(--green); }
+  .st.failed, .st.stopped { background: #c0473f; }
+  @keyframes pulse { 50% { box-shadow: 0 0 10px #59b4ff; } }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input[type=number], textarea { background: #fff; color: var(--ink); border: 1px solid var(--rim); border-radius: 4px; padding: 5px 8px; font: inherit; }
+  input[type=number] { width: 70px; }
+  textarea { width: 100%; min-height: 64px; }
+  .empty { color: var(--muted); padding: 6px 2px; }
+
+  .bar { position: sticky; bottom: 0; display: none; gap: 10px; align-items: center; justify-content: flex-end; padding: 10px 16px; z-index: 4;
+         background: linear-gradient(180deg, #24406f, #1a2f57); color: #fff; box-shadow: 0 -2px 8px rgba(0,0,0,.25); }
+  .bar.on { display: flex; }
+  .bar .note { color: #bcdcff; margin: 0; }
+  .toast { position: fixed; right: 16px; bottom: 72px; background: #fff; color: var(--ink); border: 1px solid var(--rim); padding: 10px 14px; border-radius: 6px;
+           display: none; z-index: 9; box-shadow: 0 4px 14px rgba(10, 40, 90, .3); }
+  .field { display: flex; flex-direction: column; gap: 4px; font-weight: 700; font-size: 12px; color: var(--ink2); }
+  .field input[type=text], .field input[type=password], .field input[type=number], .field select {
+    background: #fff; color: var(--ink); border: 1px solid var(--rim); border-radius: 4px;
+    padding: 5px 8px; font: inherit; min-width: 0; }
+  .api-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 8px; }
+  .api-card { border: 1px solid var(--rim2); border-radius: 5px; padding: 6px 9px; background: #fff; font-size: 12px; }
+  .api-card b { font-size: 13px; }
+  .api-card .row { margin-top: 3px; gap: 6px; }
+  .api-card code { font-size: 11px; color: var(--ink2); word-break: break-all; }
+  @media (max-width: 640px) { main { padding: 10px; } .grid { grid-template-columns: 1fr; } .title h1 { font-size: 22px; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="band">
+    <a class="back" href="#" id="liveBtn">实时</a>
+    <div class="master" id="master"></div>
+    <div class="res" id="res"></div>
+    <span class="synced" id="synced"></span>
+    <button class="sq light" id="syncBtn">同步</button>
+    <span class="acctbox" style="display:flex;gap:4px;align-items:center">
+      <span class="note" style="margin:0">账号</span>
+      <select id="acctSel" style="max-width:170px;padding:4px 6px"></select>
+      <button class="sq light" id="acctSwitch">切换</button>
+      <button class="sq light" id="acctNew" title="新建账号">＋</button>
+    </span>
+    <div class="title"><h1 id="title">幕间物语</h1><span class="en" id="titleEn">幕间物语 &amp; 强化任务</span><span class="en" style="font-size:10px;opacity:.8">__APP_VERSION__</span></div>
+  </div>
+  <nav id="tabs">
+    <button data-tab="quests" data-title="幕间物语" data-en="幕间物语 &amp; 强化任务" class="on">幕间 &amp; 强化 <span class="count" id="c-quests"></span></button>
+    <button data-tab="upgrades" data-title="灵基再临" data-en="灵基再临 &amp; 技能">灵基 &amp; 技能 <span class="count" id="c-upgrades"></span></button>
+    <button data-tab="story" data-title="主线" data-en="主线 &amp; 自由关卡">主线 <span class="count" id="c-story"></span></button>
+    <button data-tab="events" data-title="活动" data-en="活动索引 · 长期保留">活动 <span class="count" id="c-events"></span></button>
+    <button data-tab="farming" data-title="周回" data-en="3回合周回方案">周回 <span class="count" id="c-farming"></span></button>
+    <button data-tab="queue" data-title="任务队列" data-en="给 Agent 的指令">任务队列 <span class="count" id="c-queue"></span></button>
+    <button data-tab="live" data-title="实时" data-en="游戏画面">实时</button>
+    <button data-tab="settings" data-title="模型 API 设置" data-en="OpenAI 兼容接口">模型 API 设置</button>
+  </nav>
+</header>
+
+<main>
+  <section id="quests" class="on">
+    <div class="filters" id="qfilters">
+      <button class="sq" data-f="all">全部</button><button class="sq light" data-f="fav">★ 收藏</button>
+      <button class="sq light" data-f="interlude">幕间</button><button class="sq light" data-f="strengthening">强化</button>
+    </div>
+    <div class="panel"><div class="head">开放 <span class="en">可接取</span></div>
+      <div class="body"><p class="note">点击任务可勾选，然后交给 Agent。</p><div class="grid" id="open"></div></div></div>
+    <div class="panel"><div class="head">未解锁 <span class="en">解锁条件</span></div><div class="body" id="locked"></div></div>
+  </section>
+
+  <section id="upgrades">
+    <div class="panel"><div class="head">缺少的素材 <span class="en">按培养计划</span></div>
+      <div class="body"><p class="note" id="qpline"></p><div class="mats" id="missing"></div></div></div>
+    <div class="panel"><div class="head">从者 <span class="en">培养计划</span></div>
+      <div class="body"><p class="note">来自本程序的培养目标（也兼容旧 Chaldea 计划）。没有 Chaldea 也能用。</p><div id="servants"></div>
+        <details id="planEditor" style="margin-top:12px">
+          <summary style="cursor:pointer;font-weight:700">编辑培养目标</summary>
+          <div style="margin-top:8px">
+            <div class="row" style="gap:6px;align-items:center">
+              <input type="text" id="planSearch" placeholder="搜索从者名或编号" style="flex:1 1 200px;padding:5px 8px;border:1px solid var(--rim);border-radius:4px">
+              <button class="sq light" id="planSearchBtn">搜索</button>
+            </div>
+            <div id="planResults" class="note" style="margin-top:6px"></div>
+            <div id="planTargets" style="margin-top:8px"></div>
+            <div class="row" style="gap:8px;align-items:center;margin-top:8px"><button class="go" id="planSave">保存培养目标</button><span class="note" id="planState"></span></div>
+          </div>
+        </details>
+      </div></div>
+  </section>
+
+  <section id="story"><div id="wars"></div></section>
+
+  <section id="events">
+    <div class="panel"><div class="head">活动 <span class="en">活动索引 · 长期保留</span></div>
+      <div class="body"><p class="note">这里显示 Agent 已建立索引的活动。活动结束后或复刻都不会自动删除索引，只有你点「删除索引」才会移除。</p><div id="eventList"></div></div>
+    </div>
+  </section>
+
+  <section id="farming">
+    <div class="panel"><div class="head">周回方案 <span class="en">已保存</span></div>
+      <div class="body"><p class="note">由 Agent 探索找到的3回合方案，之后由 FGA 执行周回。</p><div id="farms"></div></div></div>
+  </section>
+
+  <section id="live"><iframe id="liveFrame" title="实时游戏画面" style="width:100%;border:0;display:block;height:calc(100vh - 150px);min-height:420px"></iframe></section>
+
+  <section id="queue">
+    <div class="panel"><div class="head">任务队列 <span class="en">给 Agent 的指令</span></div>
+      <div class="body">
+        <div class="row" style="margin-bottom:10px"><button class="go" id="runBtn">开始执行</button><button class="sq red" id="stopBtn">停止</button><span class="note" id="runstate" style="margin:0"></span></div>
+        <div id="tasks"></div>
+      </div></div>
+    <div class="panel"><div class="head">自定义任务</div>
+      <div class="body">
+        <textarea id="customText" placeholder="用自然语言写下任何任务，例如：清完今天的日常"></textarea>
+        <div class="row" style="margin-top:8px"><span class="note" style="margin:0">苹果预算</span><input type="number" id="customApples" min="0" value="5"><button class="sq" id="customBtn">添加</button></div>
+      </div></div>
+  </section>
+
+  <section id="settings">
+    <div class="panel"><div class="head">模型 API <span class="en">OpenAI 兼容</span></div>
+      <div class="body">
+        <p class="note">程序直接连接模型 API，不再依赖 DSH。填写任意 OpenAI Chat Completions 兼容接口；模型必须支持图像输入和 tool calling。API Key 只保存在本机 data/llm_settings.json。</p>
+        <div class="row" style="align-items:flex-end">
+          <label class="field" style="flex:1 1 340px">API 地址<input type="text" id="llmBase" placeholder="https://api.openai.com/v1" autocomplete="off"></label>
+          <label class="field" style="flex:0 1 260px">模型<input type="text" id="llmModel" placeholder="gpt-4.1" autocomplete="off"></label>
+        </div>
+        <div class="row" style="align-items:flex-end;margin-top:8px">
+          <label class="field" style="flex:1 1 340px">API Key<input type="password" id="llmKey" placeholder="sk-..." autocomplete="off"></label>
+          <label class="field">推理强度（可选）<select id="llmReasoning"><option value="">不指定</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="off">off</option></select></label>
+          <label class="field">单次结算步数（通关后重置）<input type="number" id="llmMaxSteps" min="1" value="40"></label>
+          <button class="go" id="llmSave">保存 API 设置</button>
+        </div>
+        <div class="row" style="align-items:flex-end;margin-top:8px">
+          <button class="sq light" id="llmFetchModels">读取模型列表</button>
+          <label class="field" style="flex:1 1 340px">接口返回的可用模型<select id="llmModelSelect"><option value="">先填 API 地址和 Key，再点「读取模型列表」</option></select></label>
+        </div>
+        <p class="note" id="llmState"></p>
+      </div></div>
+    <div class="panel"><div class="head">推荐模型 API <span class="en">海内外 · 点「填入」</span></div>
+      <div class="body"><p class="note" id="apiDisclaimer"></p><div class="api-grid" id="apiCatalog"></div></div></div>
+    <div class="panel"><div class="head">模拟器 ADB <span class="en">设备诊断</span></div>
+      <div class="body">
+        <p class="note">自动探测雷电/BlueStacks/夜神/MEmu/逍遥/MuMu 的本地 ADB 端口，优先选择正在运行 FGO 的设备。雷电第一实例通常是 127.0.0.1:5555（第 index 个为 5555+index×2）。多开选错可用环境变量 FGO_SERIAL 指定。</p>
+        <button class="sq light" id="adbScan">重新扫描 ADB</button>
+        <pre id="adbDiag" style="white-space:pre-wrap;font:12px/1.5 Consolas,monospace;background:#fff;border:1px solid var(--rim2);border-radius:4px;padding:8px;margin-top:8px"></pre>
+      </div></div>
+  </section>
+</main>
+
+<div class="bar" id="bar">
+  <span id="barText"></span>
+  <span class="note">苹果预算</span><input type="number" id="barApples" min="0" value="10">
+  <button class="sq light" id="barClear">清空</button><button class="go" id="barSend">交给 Agent</button>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const fmt = (n) => Number(n).toLocaleString();
+let B = null, filter = "all";
+const selected = new Map();
+
+function toast(text) { const t = $("toast"); t.textContent = text; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 3500); }
+async function post(url, body) {
+  const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: body ? JSON.stringify(body) : undefined});
+  const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText); return j;
+}
+
+function face(s) {
+  return `<div class="face r${s.rarity}"><img class="f" src="${esc(s.face)}" loading="lazy" alt=""><img class="c" src="${esc(s.class_icon)}" alt="">${s.favorite ? '<span class="fav">★</span>' : ""}</div>`;
+}
+const KIND = {interlude: "幕间", strengthening: "强化"};
+const STATUS = {queued: "排队中", running: "运行中", done: "已完成", failed: "失败", stopped: "已停止"};
+const TASK_KIND = {quests: "关卡", story: "主线", farm: "周回", custom: "自定义"};
+const stLabel = (s) => STATUS[s] || s;
+function cond(m) {
+  return m.replace(/^bond (\d+) \(has (\d+)\)$/, "羁绊 Lv.$1（现在 $2）")
+          .replace(/^ascension (\d+) \(has (-?\d+)\)$/, "灵基再临 $1（现在 $2）")
+          .replace(/^clear quest (.*)$/, "通关「$1」");
+}
+const condGroup = (m) => m.startsWith("bond") ? "羁绊" : m.startsWith("ascension") ? "灵基再临" : m.startsWith("clear quest") ? "主线关卡" : "其他";
+
+function renderHeader() {
+  const r = B.resources, i = r.icons;
+  $("master").innerHTML = `等级<span class="num">${r.level}</span><span>AP ${r.ap_max} · COST ${r.cost_max}</span>`;
+  $("res").innerHTML = [
+    ["gold", r.apples.gold], ["silver", r.apples.silver], ["bronze", r.apples.bronze],
+    ["saint_quartz", r.saint_quartz], ["qp", r.qp >= 1e9 ? (r.qp / 1e9).toFixed(2) + "B" : fmt(r.qp)],
+  ].map(([k, v]) => `<span class="pill"><img src="${esc(i[k])}" alt="">${typeof v === "number" ? fmt(v) : v}</span>`).join("");
+  const age = Math.round((Date.now() / 1000 - B.synced_at) / 60);
+  $("synced").textContent = age < 60 ? `同步于 ${age} 分钟前` : `同步于 ${Math.round(age / 60)} 小时前`;
+}
+
+function title(q) {
+  // The game has no English names for most of these: lead with the servant, keep the JP title small
+  const n = (q.name.match(/(\d+)\s*$/) || [])[1];
+  return q.kind === "strengthening" ? `${q.servant.name} · 强化${n ? " " + n : ""}` : `${q.servant.name} · 幕间`;
+}
+
+function banner(q, locked) {
+  return `<div class="plate ${q.kind} ${locked ? "locked" : ""} ${selected.has(q.quest_id) ? "sel" : ""}" ${locked ? "" : `data-q="${q.quest_id}"`}>
+    ${face(q.servant)}
+    <div class="info"><div class="qt">${esc(title(q))}</div>
+      <div class="qsub">${q.kind === "strengthening" ? "强化任务" : "幕间物语"}</div>
+      ${locked ? `<div class="jp">${esc(q.name)}</div><span class="cond">需要 ${q.missing.map((m) => esc(cond(m))).join("、")}</span>`
+               : `<div class="row" style="gap:0"><span class="apbar"><small>AP</small><span class="num">${q.ap ?? "?"}</span></span><span class="parts">${q.phases}阶段</span></div>
+                  <div class="jp">${esc(q.name)}</div>`}</div>
+  </div>`;
+}
+
+function renderQuests() {
+  const keep = (q) => filter === "all" || (filter === "fav" ? q.favorite : q.kind === filter);
+  $("c-quests").textContent = B.quests.open.length;
+  $("open").innerHTML = B.quests.open.filter(keep).map((q) => banner(q, false)).join("") || '<div class="empty">这里没有可接取的任务</div>';
+  const groups = {};
+  for (const q of B.quests.locked.filter(keep)) {
+    const key = [...new Set(q.missing.map(condGroup))].join(" + ");
+    (groups[key] ||= []).push(q);
+  }
+  $("locked").innerHTML = Object.entries(groups).sort((a, b) => b[1].length - a[1].length).map(([k, qs]) =>
+    `<details><summary>需要 ${esc(k)}<span class="badge">${qs.length}</span></summary><div class="grid">${qs.map((q) => banner(q, true)).join("")}</div></details>`).join("")
+    || '<div class="empty">没有未解锁任务</div>';
+}
+
+function renderUpgrades() {
+  const u = B.upgrades;
+  $("c-upgrades").textContent = u.servants.filter((s) => !s.can_do).length || "";
+  $("qpline").textContent = `需要 QP ${fmt(u.qp.need)}，持有 ${fmt(u.qp.have)}。`;
+  $("missing").innerHTML = u.missing.map((m) => `
+    <div class="mrow" title="${esc(m.name)}: have ${fmt(m.have)}, need ${fmt(m.need)}"><img src="${esc(m.icon)}" alt="">
+      <div class="info"><div class="nm">${esc(m.name)}</div><div class="x num">-${fmt(m.missing)}<small>${fmt(m.have)}/${fmt(m.need)}</small></div></div>
+      <button class="sq" data-farm="${esc(m.name)}" data-n="${m.missing}">周回</button></div>`).join("")
+    || '<div class="empty">素材不缺：培养计划里的内容都能完成</div>';
+  const lv = (c, t) => c === t ? `<b>${c}</b>` : `<b>${c}</b>→<i>${t}</i>`;
+  $("servants").innerHTML = (u.has_plan ? "" : '<div class="empty">还没有培养目标：打开下面的「编辑培养目标」添加。</div>') +
+    u.servants.map((s) => `
+    <div class="svt">${face(s)}
+      <div class="info"><div class="qt">${esc(s.name)} <span class="ready ${s.can_do ? "" : "no"}">${s.can_do ? "可完成" : "不足"}</span></div>
+        <div class="lv">灵基 ${lv(s.current.ascension, s.target.ascension)} · 技能 ${s.current.skills.map((c, i) => lv(c, s.target.skills[i])).join("/")}
+          · 追加 ${s.current.appends.map((c, i) => lv(c, s.target.appends[i])).join("/")} · QP ${fmt(s.qp)}</div>
+        <div class="icons">${s.materials.map((m) => `<div class="ic ${m.have >= m.need ? "ok" : "short"}" title="${esc(m.name)}"><img src="${esc(m.icon)}" loading="lazy" alt=""><span>${fmt(m.have)}/${fmt(m.need)}</span></div>`).join("")}</div></div>
+    </div>`).join("");
+}
+
+let planRoster = null;
+let planDraft = null;
+function renderPlanSearch() {
+  const box = $("planResults");
+  if (!planRoster) { box.textContent = "展开后加载名单…"; return; }
+  const q = $("planSearch").value.trim().toLowerCase();
+  if (!q) { box.textContent = "输入从者名、职阶或编号搜索。"; return; }
+  const rows = Object.entries(planRoster).filter(([no, s]) =>
+    no.includes(q) || String(s.name || "").toLowerCase().includes(q) ||
+    String(s.class || "").toLowerCase().includes(q));
+  rows.sort((a, b) => (Number(b[1].rarity) || 0) - (Number(a[1].rarity) || 0) ||
+    (Number(b[1].level) || 0) - (Number(a[1].level) || 0) || Number(a[0]) - Number(b[0]));
+  box.innerHTML = rows.slice(0, 30).map(([no, s]) => `<div class="row" style="align-items:center;gap:6px;padding:3px 0">
+    <span>${esc(s.name)} <span class="note">#${esc(no)} ${esc(s.class || "")} Lv${esc(String(s.level ?? ""))}</span></span>
+    <button class="sq light" data-plan-add="${esc(no)}" style="margin-left:auto">${planDraft && planDraft[no] ? "已添加" : "添加"}</button></div>`).join("")
+    || '<div class="empty">没有匹配的从者</div>';
+}
+function renderPlanTargets() {
+  const box = $("planTargets");
+  const keys = Object.keys(planDraft || {});
+  if (!keys.length) { box.innerHTML = '<div class="empty">还没有培养目标。搜索并添加从者。</div>'; return; }
+  box.innerHTML = keys.map((no) => {
+    const t = planDraft[no] || {};
+    const s = (planRoster && planRoster[no]) || {};
+    const sk = t.skills || [0, 0, 0];
+    const ap = (t.appendSkills || [0, 0, 0, 0, 0]).join(",");
+    return `<div class="row" style="align-items:center;gap:8px;flex-wrap:wrap;padding:5px 0;border-bottom:1px solid var(--rim2)">
+      <b>${esc(s.name || ("#" + no))}</b><span class="note">#${esc(no)} ${esc(s.class || "")}</span>
+      <label class="note">灵基 <input type="number" min="0" max="4" data-plan-no="${esc(no)}" data-plan-field="ascension" value="${Number(t.ascension || 0)}" style="width:42px"></label>
+      <label class="note">技能 ${[0, 1, 2].map((i) => `<input type="number" min="0" max="10" data-plan-no="${esc(no)}" data-plan-field="skill${i}" value="${Number(sk[i] || 0)}" style="width:42px">`).join(" ")}</label>
+      <label class="note">追加 <input type="text" data-plan-no="${esc(no)}" data-plan-field="appendSkills" value="${esc(ap)}" style="width:110px"></label>
+      <button class="sq light" data-plan-del="${esc(no)}">删除</button>
+    </div>`;
+  }).join("");
+}
+async function loadPlanEditor(force) {
+  if (planRoster && !force) return;
+  $("planState").textContent = "读取中…";
+  try {
+    const r = await fetch("/api/upgrade_plan");
+    const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText);
+    planRoster = j.roster || {}; planDraft = j.targets || {};
+    renderPlanTargets(); renderPlanSearch();
+    $("planState").textContent = Object.keys(planDraft).length ? `当前 ${Object.keys(planDraft).length} 个目标` : "";
+  } catch (err) { $("planState").textContent = err.message; }
+}
+$("planEditor").addEventListener("toggle", () => { if ($("planEditor").open) loadPlanEditor(); });
+$("planSearch").addEventListener("input", renderPlanSearch);
+$("planSearchBtn").onclick = renderPlanSearch;
+$("planResults").onclick = (e) => {
+  const b = e.target.closest("[data-plan-add]"); if (!b || !planRoster) return;
+  const no = b.dataset.planAdd; if (planDraft[no]) return;
+  const s = planRoster[no] || {};
+  planDraft[no] = {ascension: 4, skills: [10, 10, 10], appendSkills: [0, 0, 0, 0, 0], grail: Number(s.grails) || 0};
+  renderPlanTargets(); renderPlanSearch();
+};
+$("planTargets").addEventListener("input", (e) => {
+  const el = e.target; const no = el.dataset.planNo; if (!no || !planDraft[no]) return;
+  const t = planDraft[no], f = el.dataset.planField;
+  if (f === "ascension") t.ascension = Number(el.value) || 0;
+  else if (f && f.startsWith("skill")) { t.skills = t.skills || [0, 0, 0]; t.skills[Number(f.slice(5))] = Number(el.value) || 0; }
+  else if (f === "appendSkills") t.appendSkills = el.value.split(/[\s,，、]+/).filter((x) => x !== "").map(Number).map((n) => Number.isFinite(n) ? n : 0);
+});
+$("planTargets").onclick = (e) => {
+  const b = e.target.closest("[data-plan-del]"); if (!b || !planDraft) return;
+  delete planDraft[b.dataset.planDel]; renderPlanTargets(); renderPlanSearch();
+};
+$("planSave").onclick = async () => {
+  try {
+    const r = await fetch("/api/upgrade_plan", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({targets: planDraft || {}})});
+    const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText);
+    toast(`培养目标已保存（${j.count} 名）`);
+    await load();
+  } catch (err) { toast(err.message); }
+};
+
+function renderStory() {
+  $("c-story").textContent = B.story.reduce((n, w) => n + w.main.length + w.free.length, 0);
+  $("wars").innerHTML = B.story.map((w) => `
+    <div class="panel"><div class="war">${w.banner ? `<img src="${esc(w.banner)}" loading="lazy" alt="">` : ""}
+      <div class="info"><h3>${esc(w.name)}</h3>
+        <div class="meta"><span>${w.main.length} 主线</span><span>${w.free.length} 自由</span>${w.free.length ? '<span style="color:#b4541b">首次通关奖励 圣晶石</span>' : ""}</div></div>
+      <button class="go" data-war="${w.war}">交给 Agent</button></div>
+      <details><summary style="padding-left:14px">关卡</summary><div class="qlist">${[...w.main, ...w.free].map((q) => `${q.type === "main" ? "◆" : "◇"} ${esc(q.spot)}: ${esc(q.name)} (AP ${q.ap ?? "?"})`).join("<br>")}</div></details>
+    </div>`).join("") || '<div class="panel"><div class="body empty">所有主线与自由关卡都已通关</div></div>';
+}
+
+let EVENTS = null;
+function _evTime(s) { return s ? String(s).replace("T", " ").slice(0, 16) : ""; }
+function renderEvents() {
+  const box = $("eventList");
+  if (!EVENTS || !EVENTS.length) {
+    box.innerHTML = '<div class="empty">暂无活动索引。遇到新活动并成功建立索引后，会显示在这里。</div>';
+    $("c-events").textContent = "";
+    return;
+  }
+  $("c-events").textContent = EVENTS.length;
+  box.innerHTML = EVENTS.map((e) => `<div class="panel" style="margin-bottom:10px"><div class="body">
+    <div class="row" style="align-items:flex-start;gap:10px;flex-wrap:wrap">
+      ${e.has_image ? `<img src="/api/index/events/${encodeURIComponent(e.id)}/image" alt="" style="width:300px;max-width:100%;border-radius:4px;border:1px solid var(--rim2)">` : ""}
+      <div style="flex:1 1 320px">
+        <h3 style="margin:0 0 4px">${esc(e.title)}</h3>
+        <div class="note">主线 ${Number(e.main_count) || 0} · 自由 ${Number(e.free_count) || 0} · 关卡 ${(e.quests || []).length} · 索引次数 ${Number(e.seen_count) || 0}</div>
+        <div class="note">首次：${esc(_evTime(e.first_seen))} · 最近：${esc(_evTime(e.last_seen))}</div>
+        ${e.notes ? `<p class="note">${esc(e.notes)}</p>` : ""}
+        ${(e.quests || []).length ? `<ul style="font-size:13px">${e.quests.slice(0, 30).map((q) => `<li>${esc(q.name)} <span class="note">${esc(q.status || "")}${q.ap ? " · AP " + q.ap : ""}</span></li>`).join("")}</ul>` : ""}
+        <button class="sq light" data-event-del="${esc(e.id)}">删除索引</button>
+      </div>
+    </div>
+  </div></div>`).join("");
+}
+async function loadEvents() {
+  try {
+    const j = await (await fetch("/api/index/events")).json();
+    EVENTS = j.events || [];
+    renderEvents();
+  } catch (err) {
+    $("eventList").innerHTML = `<div class="empty">读取活动索引失败：${esc(err.message)}</div>`;
+  }
+}
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-event-del]"); if (!b) return;
+  if (!confirm(`确定删除活动「${(EVENTS || []).find((x) => x.id === b.dataset.eventDel)?.title || b.dataset.eventDel}」的索引和截图吗？此操作只可通过你手动确认。`)) return;
+  try {
+    const r = await fetch("/api/index/events/" + encodeURIComponent(b.dataset.eventDel), {method: "DELETE"});
+    const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText);
+    EVENTS = j.events || []; renderEvents(); toast("已删除该活动索引");
+  } catch (err) { toast(err.message); }
+});
+
+function renderFarms() {
+  $("c-farming").textContent = B.farms.length || "";
+  $("farms").innerHTML = B.farms.map((p) => `
+    <div class="svt"><div class="info"><div class="qt">${esc(p.quest_name)} <span class="ready ${p.three_turn ? "" : "no"}">${p.three_turn ? "3回合" : p.turns + " 回合"}</span></div>
+      <div class="lv">目标 ${esc(p.target_item || "?")} · 助战 ${esc(p.support)} · 御主礼装 ${esc(p.mystic_code || "-")} · ${esc(p.updated)}</div>
+      <div class="lv">${esc(p.party.join(" / "))}<br>FGA <b>${esc(p.skill_command)}</b></div>
+      ${p.notes ? `<div class="note">${esc(p.notes)}</div>` : ""}</div></div>`).join("")
+    || '<div class="empty">还没有周回方案：点击缺少素材旁的「周回」，让 Agent 探索一个</div>';
+}
+
+async function renderQueue() {
+  const s = await (await fetch("/api/queue")).json();
+  const active = s.tasks.filter((t) => t.status === "queued" || t.status === "running").length;
+  $("c-queue").textContent = active || "";
+  $("runstate").textContent = s.runner ? "Agent 正在执行任务队列" : s.agent ? "另一个 Agent 正在玩游戏" : s.syncing ? "正在同步账号" : "空闲";
+  $("runBtn").disabled = s.runner || s.agent || s.syncing || !active;
+  $("stopBtn").disabled = !s.runner;
+  $("syncBtn").disabled = s.runner || s.agent || s.syncing;
+  $("syncBtn").textContent = s.syncing ? "同步中…" : "同步";
+  $("tasks").innerHTML = s.tasks.slice().reverse().map((t) => `
+    <div class="task"><span class="st ${t.status}">${stLabel(t.status)}</span>
+      <div class="info"><div class="qt" style="font-size:14px">${esc(t.title)}</div>
+        <div class="meta">${TASK_KIND[t.kind] || t.kind}${t.apples != null ? ` · ≤${t.apples} 个苹果` : ""}${t.cost ? ` · $${t.cost.toFixed(2)}` : ""}${t.turns ? ` · ${t.turns} 回合` : ""}</div>
+        ${t.report ? `<details><summary>报告</summary><div class="note" style="white-space:pre-wrap">${esc(t.report)}</div></details>` : ""}</div>
+      ${t.status === "stopped" || t.status === "failed" ? `<button class="sq" data-retry="${t.id}">重试</button>` : ""}
+      ${t.status !== "running" ? `<button class="sq light" data-del="${t.id}">✕</button>` : ""}</div>`).join("")
+    || '<div class="empty">还没有任务</div>';
+}
+
+function renderBar() {
+  $("bar").classList.toggle("on", selected.size > 0);
+  $("barText").textContent = `${selected.size} 个关卡已选`;
+}
+
+async function load() {
+B = await (await fetch("/api/board")).json();
+if (B.error) { $("master").textContent = B.error; return; }
+if (B.windows_snapshot) {
+$("master").textContent = `Windows 快照：${B.snapshot_counts.servants} 名从者 · ${B.snapshot_counts.ces} 张礼装（无原始抓包）`;
+$("res").innerHTML = "";
+$("synced").textContent = "快照于 " + new Date(B.synced_at * 1000).toLocaleString();
+renderQuests(); renderUpgrades(); renderStory(); renderFarms();
+return;
+}
+renderHeader(); renderQuests(); renderUpgrades(); renderStory(); renderFarms();
+}
+
+document.addEventListener("click", async (e) => {
+  const el = e.target.closest("[data-tab],[data-f],[data-q],[data-farm],[data-war],[data-del],[data-retry],[data-api]");
+  if (!el) return;
+  try {
+    if (el.dataset.tab) {
+      document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b === el));
+      document.querySelectorAll("section").forEach((s) => s.classList.toggle("on", s.id === el.dataset.tab));
+      $("title").textContent = el.dataset.title; $("titleEn").innerHTML = el.dataset.en;
+      if (el.dataset.tab === "live" && !$("liveFrame").src) $("liveFrame").src = "/live?embed=1";
+    } else if (el.dataset.api) {
+      const p = (llmCatalog && llmCatalog.providers || [])[Number(el.dataset.api)];
+      if (p) {
+        $("llmBase").value = p.base_url || "";
+        $("llmModel").value = (p.models || [])[0] || "";
+        toast(`已填入 ${p.name}，可修改模型名后保存`);
+      }
+    } else if (el.dataset.f) {
+      filter = el.dataset.f; document.querySelectorAll("#qfilters button").forEach((b) => b.classList.toggle("light", b !== el)); renderQuests();
+    } else if (el.dataset.q) {
+      const id = Number(el.dataset.q); const q = B.quests.open.find((x) => x.quest_id === id);
+      selected.has(id) ? selected.delete(id) : selected.set(id, q); renderQuests(); renderBar();
+    } else if (el.dataset.farm) {
+      const n = prompt(`要让 Agent 周回多少次 ${el.dataset.farm}？`, el.dataset.n); if (!n) return;
+      const apples = prompt("这次任务的苹果预算是？", "20"); if (apples === null) return;
+      await post("/api/queue", {kind: "farm", title: `周回 ${n} 次 ${el.dataset.farm}`, payload: {item: el.dataset.farm, count: Number(n)}, apples: Number(apples)});
+      toast("周回任务已添加"); renderQueue();
+    } else if (el.dataset.war) {
+      const w = B.story.find((x) => x.war === Number(el.dataset.war));
+      await post("/api/queue", {kind: "story", title: `通关 ${w.name}`, payload: {war: w.war, war_name: w.name, quests: [...w.main, ...w.free].map((q) => ({quest_id: q.quest_id, name: q.name}))}, apples: 10});
+      toast("主线任务已添加"); renderQueue();
+    } else if (el.dataset.retry) {
+      await post(`/api/queue/${el.dataset.retry}/retry`); renderQueue();
+    } else if (el.dataset.del) {
+      await fetch(`/api/queue/${el.dataset.del}`, {method: "DELETE"}); renderQueue();
+    }
+  } catch (err) { toast(err.message); }
+});
+
+$("liveBtn").onclick = (e) => { e.preventDefault(); document.querySelector('[data-tab=live]').click(); };
+$("barClear").onclick = () => { selected.clear(); renderQuests(); renderBar(); };
+$("barSend").onclick = async () => {
+  const qs = [...selected.values()];
+  try {
+    await post("/api/queue", {kind: "quests", title: `通关 ${qs.length} 个关卡：${qs.slice(0, 3).map((q) => q.servant.name).join("、")}${qs.length > 3 ? "…" : ""}`,
+      payload: {quests: qs.map((q) => ({quest_id: q.quest_id, name: q.name, who: `${q.servant.name} 的 ${KIND[q.kind] || q.kind}`}))}, apples: Number($("barApples").value)});
+    selected.clear(); renderQuests(); renderBar(); toast("任务已添加，请到任务队列查看"); renderQueue();
+  } catch (err) { toast(err.message); }
+};
+$("customBtn").onclick = async () => {
+  const text = $("customText").value.trim(); if (!text) return;
+  try { await post("/api/queue", {kind: "custom", title: text.slice(0, 80), payload: {text}, apples: Number($("customApples").value)}); $("customText").value = ""; renderQueue(); }
+  catch (err) { toast(err.message); }
+};
+$("runBtn").onclick = async () => { try { await post("/api/queue/run"); toast("Agent 开始执行了"); renderQueue(); } catch (err) { toast(err.message); } };
+$("stopBtn").onclick = async () => { try { await post("/api/queue/stop"); renderQueue(); } catch (err) { toast(err.message); } };
+$("syncBtn").onclick = async () => {
+  try {
+    const r = await post("/api/sync");
+    if (r.sync) toast(r.sync.summary);
+    else if (r.snapshot) toast(`已导入旧box快照（${r.snapshot.roster}名从者/${r.snapshot.ces}张礼装）；不是实时抓包`);
+    else toast("同步完成");
+    await load();  // the board had rendered the old/empty capture; refresh quests/resources now
+    renderQueue();
+  } catch (err) { toast(err.message); }
+};
+
+let llmCatalog = null;
+async function loadLlmSettings() {
+  try {
+    const [s, c] = await Promise.all([fetch("/api/llm/settings").then((r) => r.json()),
+                                      fetch("/api/llm/catalog").then((r) => r.json())]);
+    $("llmBase").value = s.base_url || "";
+    $("llmModel").value = s.model || "";
+    $("llmReasoning").value = s.reasoning_effort || "";
+    $("llmMaxSteps").value = s.max_steps || 40;
+    $("llmKey").value = "";
+    $("llmKey").placeholder = s.has_key ? `已保存 ${s.api_key_hint}（留空保持不变）` : "sk-...";
+    $("llmState").textContent = s.configured ? "已配置：运行队列时使用上面的 API。" : "未配置 — 填好 API 地址、模型和 Key 后保存";
+    llmCatalog = c;
+    renderApiCatalog(c);
+    if (s.configured) loadModelOptions();
+  } catch (err) { $("llmState").textContent = "读取设置失败：" + err.message; }
+}
+async function loadModelOptions() {
+  const sel = $("llmModelSelect"); sel.innerHTML = '<option value="">读取中…</option>';
+  $("llmFetchModels").disabled = true;
+  try {
+    const r = await fetch("/api/llm/models", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({base_url: $("llmBase").value.trim(), api_key: $("llmKey").value.trim()})});
+    const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText);
+    sel.innerHTML = '<option value="">— 选择模型 —</option>' +
+      j.models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+    const cur = $("llmModel").value.trim();
+    if (j.models.includes(cur)) sel.value = cur;
+    else if (j.models.length === 1) { sel.value = j.models[0]; $("llmModel").value = j.models[0]; }
+    $("llmState").textContent = `API 正常：已从 ${j.url} 读取 ${j.count} 个模型。`;
+    toast(`已读取 ${j.count} 个模型`);
+  } catch (err) {
+    sel.innerHTML = '<option value="">读取失败，可手动填写模型名</option>';
+    $("llmState").textContent = err.message;
+    toast(err.message);
+  } finally { $("llmFetchModels").disabled = false; }
+}
+$("llmFetchModels").onclick = () => loadModelOptions();
+$("llmModelSelect").onchange = () => { if ($("llmModelSelect").value) $("llmModel").value = $("llmModelSelect").value; };
+function renderApiCatalog(c) {
+  const box = $("apiCatalog"); if (!box) return;
+  box.innerHTML = (c.providers || []).map((p, i) => `<div class="api-card">
+    <div class="row"><b>${esc(p.name)}</b><span class="note" style="margin:0">${esc(p.region)}</span>
+      <button class="sq light" data-api="${i}" style="margin-left:auto">填入</button></div>
+    <code>${esc(p.base_url || "（自定义：填写你的网关地址）")}</code>
+    <div class="note" style="margin:3px 0 0">示例模型：${esc((p.models || []).join(" / ") || "按控制台填写")} · ${esc(p.note || "")}</div>
+  </div>`).join("");
+  $("apiDisclaimer").textContent = c.disclaimer || "";
+}
+$("llmSave").onclick = async () => {
+  try {
+    const r = await fetch("/api/llm/settings", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({base_url: $("llmBase").value.trim(), model: $("llmModel").value.trim(),
+        api_key: $("llmKey").value.trim(), reasoning_effort: $("llmReasoning").value,
+        max_steps: Number($("llmMaxSteps").value)})});
+    const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText);
+    toast("API 设置已保存");
+    loadLlmSettings();
+  } catch (err) { toast(err.message); }
+};
+
+async function loadAdbDiag(rescan) {
+  try {
+    const r = await fetch("/api/adb", {method: rescan ? "POST" : "GET"});
+    const j = await r.json();
+    $("adbDiag").textContent = (j.error ? "错误：" + j.error + "\n" : "") +
+      "FGO_SERIAL: " + (j.fgo_serial || "(未识别)") + "\nadb: " + (j.adb_dir || "(未找到)") +
+      "\n" + (j.summary || "");
+  } catch (err) { $("adbDiag").textContent = "读取ADB诊断失败：" + err.message; }
+}
+$("adbScan").onclick = async () => {
+  $("adbScan").disabled = true;
+  try { await loadAdbDiag(true); toast("ADB 已重新检测"); } finally { $("adbScan").disabled = false; }
+};
+
+let ACCOUNTS = null;
+async function loadAccounts() {
+  try {
+    const j = await (await fetch("/api/accounts")).json();
+    ACCOUNTS = j;
+    const sel = $("acctSel");
+    sel.innerHTML = (j.accounts || []).map((a) =>
+      `<option value="${esc(a.id)}" ${a.current ? "selected" : ""}>${esc(a.name)} · ${a.server === "jp" ? "日服" : "国服"}</option>`).join("");
+    if (!sel.options.length) sel.innerHTML = '<option value="">（没有账号）</option>';
+  } catch (err) { console.warn("accounts", err); }
+}
+async function switchAccount(id) {
+  if (!id) return;
+  if (ACCOUNTS && id === ACCOUNTS.current) { toast("已经在这个账号"); return; }
+  const opt = $("acctSel").options[$("acctSel").selectedIndex];
+  if (!confirm(`切换到「${opt ? opt.textContent : id}」？\n程序会重启；每个账号使用独立数据目录，不会互相覆盖。`)) return;
+  try {
+    await post("/api/accounts/switch", {id});
+    toast("正在切换并重启…");
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 500));
+      try {
+        const j = await (await fetch("/api/accounts")).json();
+        if (j.current === id) { location.reload(); return; }
+      } catch (e) {}
+    }
+    toast("重启超时，请手动重新打开程序");
+  } catch (err) { toast(err.message); }
+}
+$("acctSwitch").onclick = () => switchAccount($("acctSel").value);
+$("acctNew").onclick = async () => {
+  const name = prompt("新账号名称（例如：第二个号）", "");
+  if (!name) return;
+  const jp = confirm("这个账号是日服吗？\n确定 = 日服，取消 = 国服");
+  try {
+    const r = await post("/api/accounts/create", {name: name.trim(), server: jp ? "jp" : "cn"});
+    await loadAccounts();
+    $("acctSel").value = r.account.id;
+    toast("已新建独立账号：" + r.account.name);
+    if (confirm("是否立即切换到新账号并重启？")) await switchAccount(r.account.id);
+  } catch (err) { toast(err.message); }
+};
+
+load(); renderQueue(); loadLlmSettings(); loadAdbDiag(false); loadEvents(); loadAccounts();
+setInterval(renderQueue, 5000);
+setInterval(load, 60000);
+setInterval(loadEvents, 15000);
+</script>
+</body>
+</html>

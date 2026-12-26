@@ -1,0 +1,450 @@
+{
+  "version": 1,
+  "reference_resolution": [1920, 1080],
+  "screens": [
+    {
+      "id": "grand_duel_caster_list",
+      "description": "冠位戴冠战·魔术师关卡列表",
+      "required_anchors": ["title", "caster", "quest_vii_label"],
+      "anchors": {
+        "title": {
+          "template": "templates/grand_duel_caster_list/title.png",
+          "threshold": 0.80
+        },
+        "caster": {
+          "template": "templates/grand_duel_caster_list/caster.png",
+          "threshold": 0.80
+        },
+        "quest_vii_label": {
+          "template": "templates/grand_duel_caster_list/quest_vii_label.png",
+          "threshold": 0.80
+        },
+        "back_button": {
+          "template": "templates/grand_duel_caster_list/back_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_duel_caster_vii_confirm",
+      "description": "冠位钻研战【魔术师】VII 出击确认弹窗",
+      "required_anchors": ["title", "challenge_prompt", "start_button"],
+      "anchors": {
+        "title": {
+          "template": "templates/grand_duel_caster_vii_confirm/title.png",
+          "threshold": 0.80
+        },
+        "challenge_prompt": {
+          "template": "templates/grand_duel_caster_vii_confirm/challenge_prompt.png",
+          "threshold": 0.80
+        },
+        "start_button": {
+          "template": "templates/grand_duel_caster_vii_confirm/start_button.png",
+          "threshold": 0.80
+        },
+        "cancel_button": {
+          "template": "templates/grand_duel_caster_vii_confirm/cancel_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_duel_support_select",
+      "description": "冠位钻研战【魔术师】VII 助战选择页（列表已加载）",
+      "required_anchors": ["title", "class_info_button"],
+      "anchors": {
+        "title": {
+          "template": "templates/grand_duel_support_select/title.png",
+          "threshold": 0.80
+        },
+        "formation_limit": {
+          "template": "templates/grand_duel_support_select/formation_limit.png",
+          "threshold": 0.80
+        },
+        "class_info_button": {
+          "template": "templates/grand_duel_support_select/class_info_button.png",
+          "threshold": 0.80
+        },
+        "back_button": {
+          "template": "templates/grand_duel_support_select/back_button.png",
+          "threshold": 0.80
+        },
+        "top_support_row": {
+          "template": "templates/grand_duel_support_select/top_support_row.png",
+          "threshold": 0.80
+        },
+        "scheherazade_support_row": {
+          "template": "templates/grand_duel_support_select/scheherazade_support_row.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_duel_caster_select",
+      "description": "冠位戴冠战·魔术师职业选择页（右上有冠位星图分值/冠位编制）",
+      "required_anchors": ["caster_class_card", "formation_button", "menu_button"],
+      "anchors": {
+        "caster_class_card": {
+          "template": "templates/grand_duel_caster_select/caster_class_card.png",
+          "threshold": 0.80
+        },
+        "formation_button": {
+          "template": "templates/grand_duel_caster_select/formation_button.png",
+          "threshold": 0.80
+        },
+        "menu_button": {
+          "template": "templates/grand_duel_caster_select/menu_button.png",
+          "threshold": 0.80
+        },
+        "challenge_button": {
+          "template": "templates/grand_duel_caster_select/challenge_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_graph",
+      "description": "冠位编队 Grand Graph（各职阶自前 Grand Servant；当前魔术师为汉斯 Lv109）",
+      "required_anchors": ["title", "grand_caster_slot"],
+      "anchors": {
+        "title": {
+          "template": "templates/grand_graph/title.png",
+          "threshold": 0.80
+        },
+        "grand_caster_slot": {
+          "template": "templates/grand_graph/grand_caster_slot.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_graph_caster_slot_dialog",
+      "description": "Grand Graph魔术师冠位槽点开后的选定说明/菜单（可前往星图分值、选定变更、选定解除）",
+      "required_anchors": ["dialog_text", "clear_grand_button"],
+      "anchors": {
+        "dialog_text": {
+          "template": "templates/grand_graph_caster_slot_dialog/dialog_text.png",
+          "threshold": 0.80
+        },
+        "clear_grand_button": {
+          "template": "templates/grand_graph_caster_slot_dialog/clear_grand_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_graph_clear_confirm",
+      "description": "选定解除确认框：汉斯·安徒生［冠位魔术师］，回溯罗盘所需1/持有37，取消/决定",
+      "required_anchors": ["confirm_text", "confirm_button"],
+      "anchors": {
+        "confirm_text": {
+          "template": "templates/grand_graph_clear_confirm/confirm_text.png",
+          "threshold": 0.80
+        },
+        "confirm_button": {
+          "template": "templates/grand_graph_clear_confirm/confirm_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_graph_clear_slider_confirm",
+      "description": "选定解除再度确认：消耗1回溯罗盘，必须把滑块滑至最右端才能解锁决定按钮",
+      "required_anchors": ["title", "slider_prompt", "locked_confirm_button"],
+      "anchors": {
+        "title": {
+          "template": "templates/grand_graph_clear_slider_confirm/title.png",
+          "threshold": 0.80
+        },
+        "slider_prompt": {
+          "template": "templates/grand_graph_clear_slider_confirm/slider_prompt.png",
+          "threshold": 0.80
+        },
+        "locked_confirm_button": {
+          "template": "templates/grand_graph_clear_slider_confirm/locked_confirm_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_graph_clear_slider_ready",
+      "description": "选定解除滑块已滑到最右，决定按钮已解锁（尚未最终确认）",
+      "required_anchors": ["title", "slider_prompt", "unlocked_confirm_button"],
+      "anchors": {
+        "title": {
+          "template": "templates/grand_graph_clear_slider_confirm/title.png",
+          "threshold": 0.80
+        },
+        "slider_prompt": {
+          "template": "templates/grand_graph_clear_slider_confirm/slider_prompt.png",
+          "threshold": 0.80
+        },
+        "unlocked_confirm_button": {
+          "template": "templates/grand_graph_clear_slider_confirm/unlocked_confirm_button.png",
+          "threshold": 0.80
+        },
+        "ready_confirm_button": {
+          "template": "templates/grand_graph_clear_slider_confirm/ready_confirm_button.png",
+          "threshold": 0.90
+        }
+      }
+    },
+    {
+      "id": "grand_graph_clear_success",
+      "description": "已解除汉斯冠位选定的成功提示：回溯罗盘37→36，中央关闭按钮",
+      "required_anchors": ["success_text", "close_success_button"],
+      "anchors": {
+        "success_text": {
+          "template": "templates/grand_graph_clear_success/success_text.png",
+          "threshold": 0.80
+        },
+        "close_success_button": {
+          "template": "templates/grand_graph_clear_success/close_success_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_graph_caster_empty",
+      "description": "Grand Graph魔术师槽已解除后：显示SELECT / GRAND CASTER，顶部罗盘36",
+      "required_anchors": ["title", "grand_caster_empty_slot"],
+      "anchors": {
+        "title": {
+          "template": "templates/grand_graph/title.png",
+          "threshold": 0.80
+        },
+        "grand_caster_empty_slot": {
+          "template": "templates/grand_graph/grand_caster_empty_slot.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_select_caster",
+      "description": "冠位选定 Grand Select：在Grand Caster候选间左右切换，底部决定",
+      "required_anchors": ["title", "prompt", "next_candidate_arrow", "confirm_candidate_button"],
+      "anchors": {
+        "title": {
+          "template": "templates/grand_select_caster/title.png",
+          "threshold": 0.80
+        },
+        "prompt": {
+          "template": "templates/grand_select_caster/prompt.png",
+          "threshold": 0.80
+        },
+        "next_candidate_arrow": {
+          "template": "templates/grand_select_caster/next_candidate_arrow.png",
+          "threshold": 0.80
+        },
+        "confirm_candidate_button": {
+          "template": "templates/grand_select_caster/confirm_candidate_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_select_caster_confirm",
+      "description": "冠位从者选定确认：是否选定汉斯·安徒生为冠位魔术师并进行冠位戴冠（取消/确定）",
+      "required_anchors": ["title_text", "confirm_button"],
+      "anchors": {
+        "title_text": {
+          "template": "templates/grand_select_caster_confirm/title_text.png",
+          "threshold": 0.80
+        },
+        "confirm_button": {
+          "template": "templates/grand_select_caster_confirm/confirm_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_select_success",
+      "description": "已选定汉斯·克里斯蒂安·安徒生为冠位从者［冠位魔术师］的成功提示（罗盘36，关闭按钮）",
+      "required_anchors": ["success_text", "close_success_button"],
+      "anchors": {
+        "success_text": {
+          "template": "templates/grand_select_success/success_text.png",
+          "threshold": 0.80
+        },
+        "close_success_button": {
+          "template": "templates/grand_select_success/close_success_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_graph_caster_reselected",
+      "description": "已选回汉斯后的Grand Graph：汉斯Lv109重新为Grand Caster，顶部罗盘36（视觉略有别于最初）",
+      "required_anchors": ["title", "grand_caster_reselected_slot"],
+      "anchors": {
+        "title": {
+          "template": "templates/grand_graph/title.png",
+          "threshold": 0.80
+        },
+        "grand_caster_reselected_slot": {
+          "template": "templates/grand_graph/grand_caster_reselected_slot.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_duel_menu_overlay",
+      "description": "冠位戴冠战职业选择页上打开的底部菜单：终端/编队/强化/召唤/商店/好友/个人空间",
+      "required_anchors": ["caster_class_card", "duel_menu_panel"],
+      "anchors": {
+        "caster_class_card": {
+          "template": "templates/grand_duel_caster_select/caster_class_card.png",
+          "threshold": 0.80
+        },
+        "duel_menu_panel": {
+          "template": "templates/grand_duel_menu_overlay/duel_menu_panel.png",
+          "threshold": 0.80
+        },
+        "party_formation_button": {
+          "template": "templates/grand_duel_menu_overlay/party_formation_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "formation_menu",
+      "description": "编制 Formation菜单：队伍编制 / 助战编制 / 灵基一览 / 灵基保管室（从冠位戴冠战菜单进入）",
+      "required_anchors": ["formation_title", "party_formation_row"],
+      "anchors": {
+        "formation_title": {
+          "template": "templates/formation_menu/formation_title.png",
+          "threshold": 0.80
+        },
+        "party_formation_row": {
+          "template": "templates/formation_menu/party_formation_row.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "party_formation",
+      "description": "队伍编成 VIII：6槽队伍页（从编制菜单进入，底部有御主装备/变更配置/自动编队/队伍编成等）",
+      "required_anchors": ["party_formation_title", "party_formation_bottom_bar"],
+      "anchors": {
+        "party_formation_title": {
+          "template": "templates/party_formation/party_formation_title.png",
+          "threshold": 0.80
+        },
+        "party_formation_bottom_bar": {
+          "template": "templates/party_formation/party_formation_bottom_bar.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_duel_party_confirm",
+      "description": "冠位戴冠战VII的队伍确认/编成：1-4已编入，槽5/6为空并写只可编入魔术师；总消耗48/113",
+      "required_anchors": ["party_confirm_title", "empty_slot5_select", "empty_slot6_select"],
+      "anchors": {
+        "party_confirm_title": {
+          "template": "templates/grand_duel_party_confirm/party_confirm_title.png",
+          "threshold": 0.80
+        },
+        "empty_slot5_select": {
+          "template": "templates/grand_duel_party_confirm/empty_slot5_select.png",
+          "threshold": 0.80
+        },
+        "empty_slot6_select": {
+          "template": "templates/grand_duel_party_confirm/empty_slot6_select.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "servant_select_caster",
+      "description": "从者选择（编制限制：只可编入魔术师）：顶排6张Lv90卡，第5张玉藻前、第6张诸葛孔明",
+      "required_anchors": ["servant_select_title", "tamamo_card"],
+      "anchors": {
+        "servant_select_title": {
+          "template": "templates/servant_select_caster/servant_select_title.png",
+          "threshold": 0.80
+        },
+        "tamamo_card": {
+          "template": "templates/servant_select_caster/tamamo_card.png",
+          "threshold": 0.80
+        },
+        "kongming_card": {
+          "template": "templates/servant_select_caster/kongming_card.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_duel_party_edit",
+      "description": "冠位戴冠战改队编辑态：编成限制只有魔术师，第5槽已放玉藻前，第6槽仍空（总消耗64/113），底部取消/决定",
+      "required_anchors": ["party_edit_limit_banner", "empty_slot6_select"],
+      "anchors": {
+        "party_edit_limit_banner": {
+          "template": "templates/grand_duel_party_edit/party_edit_limit_banner.png",
+          "threshold": 0.80
+        },
+        "empty_slot6_select": {
+          "template": "templates/grand_duel_party_confirm/empty_slot6_select.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "servant_select_caster_after_tamamo",
+      "description": "第6槽从者选择：总消耗64/113，玉藻前卡显示编队标，孔明卡在顶排第6张同位置可选",
+      "required_anchors": ["servant_select_title", "tamamo_marked_card"],
+      "anchors": {
+        "servant_select_title": {
+          "template": "templates/servant_select_caster/servant_select_title.png",
+          "threshold": 0.80
+        },
+        "tamamo_marked_card": {
+          "template": "templates/servant_select_caster_after_tamamo/tamamo_marked_card.png",
+          "threshold": 0.80
+        },
+        "kongming_card": {
+          "template": "templates/servant_select_caster/kongming_card.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_duel_party_edit_full",
+      "description": "改队完成态（待确认）：第5槽玉藻前、第6槽诸葛孔明，总消耗80/113，底部决定按钮可用",
+      "required_anchors": ["party_edit_limit_banner", "slot6_kongming_card"],
+      "anchors": {
+        "party_edit_limit_banner": {
+          "template": "templates/grand_duel_party_edit/party_edit_limit_banner.png",
+          "threshold": 0.80
+        },
+        "slot6_kongming_card": {
+          "template": "templates/grand_duel_party_edit_full/slot6_kongming_card.png",
+          "threshold": 0.80
+        },
+        "confirm_party_edit_button": {
+          "template": "templates/grand_duel_party_edit_full/confirm_party_edit_button.png",
+          "threshold": 0.80
+        }
+      }
+    },
+    {
+      "id": "grand_duel_party_confirm_new_team",
+      "description": "改队提交后的VII队伍确认：第5玉藻前、第6诸葛孔明，总消耗80/113，右下开始任务",
+      "required_anchors": ["party_confirm_title", "new_team_slot6_kongming"],
+      "anchors": {
+        "party_confirm_title": {
+          "template": "templates/grand_duel_party_confirm/party_confirm_title.png",
+          "threshold": 0.80
+        },
+        "new_team_slot6_kongming": {
+          "template": "templates/grand_duel_party_confirm_new_team/new_team_slot6_kongming.png",
+          "threshold": 0.80
+        },
+        "start_quest_button": {
+          "template": "templates/grand_duel_party_confirm_new_team/start_quest_button.png",
+          "threshold": 0.80
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "promote_streak": 2,
+  "promote_min_runs": 2,
+  "promote_min_success_rate": 0.75,
+  "probation_fail_streak": 2,
+  "disable_fail_streak": 3,
+  "max_candidates_per_shape": 20
+}

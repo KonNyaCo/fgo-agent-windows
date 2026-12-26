@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "active": "main",
+  "next_id": 3,
+  "accounts": [
+    {
+      "id": "main",
+      "name": "主账号（国服）",
+      "server": "cn",
+      "data": "data"
+    },
+    {
+      "id": "jp",
+      "name": "日服账号",
+      "server": "jp",
+      "data": "data-jp"
+    }
+  ]
+}

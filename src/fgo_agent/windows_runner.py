@@ -1,0 +1,1093 @@
+"""Standalone Windows queue runner: OpenAI-compatible model API + direct MCP tool loop.
+
+DSH is NOT required at runtime. The user fills API URL / API key / model in the board's
+"模型 API 设置" tab (data/llm_settings.json). This worker calls
+``<base_url>/chat/completions`` with the curated online fgo MCP tools, executes tool calls
+in-process through ``server.mcp.call_tool``, enforces script-first orchestration, single
+game-tool-per-turn serialization, deterministic apple budgets, automatic candidate
+extraction/backfill, and Issue-2 final-report fact verification.
+
+    python -m fgo_agent.windows_runner
+"""
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from urllib import error as urlerror
+from urllib import request as urlrequest
+
+from . import tasks
+from .llm_settings import load_settings
+from .runtime_profile import DATA as PROFILE_DATA
+
+PROJECT = Path(__file__).resolve().parents[2]
+LOG_DIR = PROJECT / "evidence" / "windows_desktop_logs"
+PID_FILE = PROFILE_DATA / "windows_runner.pid"
+STATE_FILE = PROFILE_DATA / "windows_runner.json"
+MAX_TOOL_TEXT = 18000
+
+# Admin/maintenance tools belong in the board UI or manual CLI, not in the online agent's
+# every-turn tool schema (reduces prompt bloat and context drift).
+_ADMIN_ONLY_TOOLS = frozenset({
+    "index_audit_log",
+    "list_index_revisions",
+    "rollback_index",
+    "cleanup_index",
+    "quarantine_script",
+    "release_quarantined_script",
+    "dedupe_candidate_scripts",
+    "refresh_icon_index",
+})
+
+# Tools that mutate or wait on the live emulator screen: strictly 1 per model turn.
+_GAME_ACTION_TOOLS = frozenset({
+    "tap", "swipe", "back", "wait", "launch_fgo", "restart_fgo",
+    "advance", "act", "open_cards", "play_cards", "close_cards",
+    "farm_battle", "execute_enemy_script", "execute_turn_script",
+    "select_servant", "select_ce", "select_support", "refill_ap",
+})
+
+WINDOWS_WORKFLOW_HINT = """
+Windows 执行闭环（精简版，与 CLAUDE.md 一致，不冲突）：
+1. 脚本优先（强制）：进关卡或配队前，先调 `select_quest_script(quest_id, quest_name, shape, hp_per_wave)`；
+   若返回 `can_run_full_script=true`，直接按其编队/助战进战斗并调对应内置脚本器（`farm_battle` / `execute_enemy_script`），禁止逐回合手操。
+2. 从者养成刷本：用户给出养成目标或缺少素材时，先调 `plan_upgrade_farming(...)`（需要保存目标先调 `set_upgrade_targets`），按其推荐的刷本顺序与已有脚本执行。
+3. 编队索引选队：需要组队时先调 `select_formation_script(...)` 从已有编队/模板/敌阵索引中选已持有从者的队伍，其次再 `bond_fill` + `prepare_battle`。
+4. 主线推进与攻略学习：无脚本的主线/高难先 `lookup_quest_guide` + `scout_quest` + `prepare_battle`（必要时调 `plan_battle` 推理），打完后无论 Atlas 是否有 `quest_id` 都要用 `learn_quest_guide(quest_name=..., gimmicks=..., counters=..., outcome="cleared")` 沉淀机制与倍率；注意：使用灵脉石/令咒续关的通关严禁传 `verified=true`，且回合数必须以程序实测 `turn_in_wave` 为准；若摸索出更优/更快稳定轴，调 `update_and_optimize_script` 自动更新脚本库。
+5. 自动学习模板、职阶纠错与配礼装核实：`select_servant` / `select_ce` 返回 `learning_armed` 时，直接手动点击目标卡面（礼装再点右下「决定」）即可自动录模板；落盘后立刻核对编队槽位是否真是目标从者，若点错（如把剑士点成狂阶）必须立刻调用 `delete_template(template_id=...)` 删除错误模板并换回克制职阶从者，绝不将错就错带着非克制从者进本。编队界面看到空白礼装槽且 COST 允许时，严禁凭上一关笔记主观猜测“无礼装槽/特殊编队禁礼装”，必须至少点击一次空白槽核实或读到明确禁用文字，否则必须配齐礼装。
+6. 安全回体与换人规则：遇到 `ap_refill` 画面时，一律调用 `refill_ap(apple="gold"|"silver"|"bronze"|"copper")`，严禁裸 `tap` 圣晶石，并遵守本次任务的苹果上限。战斗中用换人 `x` 时，若后排已有替补上过场，剩余候补会左移到第 1 位（用 `x11` 而非空位 `x13`）。
+7. 单步操作与终报核验：每轮只调用 1 个游戏操作工具；写最终报告/笔记前核对最新截图、本场实际编队与程序观测回合数，只列本场真实上场的从者与真实回合数，绝不混用上一场或旧笔记的队伍与数字。
+"""
+
+
+def _configure_game_env() -> None:
+    """Same environment the old MCP wrapper used: MuMu adb, JDK, writable Java temp."""
+    from .windows_desktop import _configure_paths
+    _configure_paths()  # adds MuMu adb to PATH and discovers the current FGO_SERIAL
+    jdk = PROJECT / ".gradle-home" / "jdks" / "jdk-21.0.13.1+2"
+    if jdk.is_dir():
+        os.environ.setdefault("JAVA_HOME", str(jdk))
+        os.environ["PATH"] = str(jdk / "bin") + os.pathsep + os.environ.get("PATH", "")
+    tmp = PROJECT / ".tmp"
+    tmp.mkdir(exist_ok=True)
+    os.environ["TEMP"] = str(tmp)
+    os.environ["TMP"] = str(tmp)
+    os.environ.setdefault("JAVA_TOOL_OPTIONS", f"-Djava.io.tmpdir={tmp}")
+
+
+def _system_prompt() -> str:
+    try:
+        guide = (PROJECT / "CLAUDE.md").read_text(encoding="utf-8")
+    except OSError:
+        guide = ""
+    return (
+        "You are an autonomous FGO agent operating the Windows Android device through the "
+        "provided fgo tools. Prefer built-in scripts whenever a verified script can run the "
+        "fight; call at most ONE game-action tool per turn; read the screenshot/state before "
+        "acting; and ground your final report strictly in the current fight's actual facts.\n\n"
+        + guide
+    )
+
+
+def _endpoint(settings: dict) -> str:
+    base = str(settings.get("base_url") or "").strip().rstrip("/")
+    if not base:
+        raise RuntimeError("尚未配置模型 API：请到桌面版「模型 API 设置」填写 API 地址与模型（或设置 FGO_LLM_BASE_URL/FGO_LLM_MODEL）。")
+    if base.endswith("/chat/completions"):
+        return base
+    return base + "/chat/completions"
+
+
+def _chat(settings: dict, messages: list, tools: list | None) -> dict:
+    body: dict = {
+        "model": settings.get("model", ""),
+        "messages": messages,
+        "stream": False,
+    }
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
+    if not str(settings.get("model") or "").strip():
+        raise RuntimeError("尚未配置模型名称：请到桌面版「模型 API 设置」填写。")
+    if settings.get("reasoning_effort"):
+        body["reasoning_effort"] = settings["reasoning_effort"]
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if settings.get("api_key"):
+        headers["Authorization"] = "Bearer " + str(settings["api_key"])
+    req = urlrequest.Request(_endpoint(settings), data=data, headers=headers, method="POST")
+    timeout = int(settings.get("timeout_seconds") or 300)
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            with urlrequest.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+            break
+        except urlerror.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:1000]
+            except Exception:
+                pass
+            last_error = RuntimeError(f"LLM API HTTP {exc.code}：{detail}")
+            if exc.code in (408, 429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise last_error from exc
+        except (urlerror.URLError, TimeoutError, OSError) as exc:
+            last_error = RuntimeError(f"LLM API 请求失败：{exc}")
+            if attempt < 2:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise last_error from exc
+    else:
+        raise last_error or RuntimeError("LLM API 请求失败")
+    try:
+        result = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"LLM API 返回的不是 JSON：{raw[:300]!r}") from exc
+    if isinstance(result, dict) and result.get("error"):
+        err = result["error"]
+        raise RuntimeError(f"LLM API 返回错误：{err.get('message') if isinstance(err, dict) else err}")
+    return result
+
+
+def _assistant_text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in ("text", "output_text"):
+                parts.append(str(part.get("text") or ""))
+        return "\n".join(parts)
+    return ""
+
+
+def _mcp_parts(result) -> tuple[str, list[str]]:
+    """Return (joined text, list of image data URL base64)."""
+    texts: list[str] = []
+    images: list[str] = []
+    for block in getattr(result, "content", None) or []:
+        item = block.model_dump() if hasattr(block, "model_dump") else {}
+        kind = item.get("type")
+        if kind == "text":
+            texts.append(str(item.get("text") or ""))
+        elif kind == "image":
+            mime = item.get("mimeType") or item.get("mime_type") or "image/jpeg"
+            data = item.get("data") or ""
+            if data:
+                images.append(f"data:{mime};base64,{data}")
+    return "\n".join(texts), images
+
+
+def _settlement_from_tool(name: str, args: dict, text: str) -> int:
+    """Number of confirmed quest-clear settlements in a successful tool result."""
+    try:
+        if name == "farm_battle":
+            return max(0, int(json.loads(text).get("runs") or 0))
+        if name == "execute_enemy_script":
+            ex = json.loads(text).get("enemy_script_execution") or {}
+            return max(0, int(ex.get("runs") or 0)) if ex.get("success") else 0
+        if name == "execute_turn_script":
+            ex = json.loads(text).get("turn_script_execution") or {}
+            return 1 if ex.get("success") else 0
+        if name in ("record_farm_result", "record_template_result"):
+            return 1 if str(args.get("outcome") or "").lower() == "success" else 0
+        if name == "record_flow_index":
+            if str(args.get("outcome") or "success").lower() != "success":
+                return 0
+            return 1 if json.loads(text).get("quest_id") else 0
+        if name == "advance":
+            return 1 if json.loads(text).get("screen") == "repeat" else 0
+    except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
+        return 0
+    return 0
+
+
+def _detect_settlement(
+    name: str,
+    args: dict,
+    text: str,
+    result_state,
+    *,
+    in_battle_session: bool,
+    battle_saw_withdraw: bool,
+    battle_saw_result: bool,
+    manual_actions: int,
+    battle_settled_in_epoch: bool,
+) -> int:
+    """Determine confirmed clear count for a successful tool call.
+
+    Persists across intermediate ``screen="unknown"`` / ``"loading"`` frames between
+    ``play_cards`` and ``advance -> menu`` (story/boss quests have no Repeat button),
+    while refusing to treat a withdraw/defeat return to ``menu`` as a clear.
+    """
+    clear_count = _settlement_from_tool(name, args, text)
+    new_screen = result_state.get("screen") if isinstance(result_state, dict) else None
+    saw_result_now = bool(isinstance(result_state, dict) and result_state.get("saw_result"))
+    has_battle_state = bool(isinstance(result_state, dict) and result_state.get("battle"))
+
+    if (
+        not clear_count
+        and in_battle_session
+        and not battle_saw_withdraw
+        and name in ("play_cards", "advance")
+        and new_screen in ("menu", "repeat", "ap_refill")
+        and not has_battle_state
+        and (new_screen == "repeat" or battle_saw_result or saw_result_now or manual_actions > 0)
+    ):
+        clear_count = 1
+
+    # Prevent duplicate settlement reset when record_flow_index/record_farm_result
+    # is called immediately after advance->repeat/menu already settled the same fight.
+    if (
+        clear_count
+        and battle_settled_in_epoch
+        and name in ("record_flow_index", "record_farm_result", "record_template_result")
+    ):
+        return 0
+    return clear_count
+
+
+def _drop_old_screenshots(messages: list) -> int:
+    """Keep only the newest screenshot message in the model context."""
+    dropped = 0
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") == "image_url" for part in content):
+            message["content"] = ("(An earlier screenshot was omitted from model context to save "
+                                  "tokens; any index copy remains on disk. Call look() if you need "
+                                  "a fresh screenshot.)")
+            dropped += 1
+    return dropped
+
+
+def _new_fight_facts(epoch: int) -> dict:
+    return {
+        "epoch": epoch,
+        "quest_id": None,
+        "party": [],
+        "max_field_servants": 0,
+        "max_wave": 0,
+        "max_turn_in_wave": 0,
+        "wave_max_turns": {},
+        "observed_total_turns": 0,
+        "continues": 0,
+        "checked_ce": False,
+        "scripts_used": [],
+        "used_spells": False,
+        "clears": 0,
+    }
+
+
+def _clean_party_names(party: list | None) -> list[str]:
+    out: list[str] = []
+    for raw in party or []:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        clean = s.split("+", 1)[0].strip()
+        for prefix in ("support:", "assist:", "助战:", "助战：", "好友:"):
+            if clean.lower().startswith(prefix):
+                clean = clean[len(prefix):].strip()
+        if clean and clean not in out:
+            out.append(clean)
+    return out
+
+
+def _update_fight_facts(fight: dict, name: str, args: dict, result_state, text: str) -> None:
+    if name in ("prepare_battle", "record_flow_index", "save_enemy_script", "update_and_optimize_script"):
+        if args.get("quest_id") is not None:
+            fight["quest_id"] = args.get("quest_id")
+        if args.get("party"):
+            fight["party"] = _clean_party_names(args.get("party"))
+        if args.get("used_spells"):
+            fight["used_spells"] = True
+    elif name == "bond_fill":
+        m = re.search(r"(?m)^party\s*=\s*(\[[^\n]+\])", str(text or ""))
+        if m:
+            try:
+                fight["party"] = _clean_party_names(json.loads(m.group(1)))
+            except Exception:
+                pass
+    elif name == "select_quest_script" and isinstance(result_state, dict):
+        if result_state.get("quest_id") is not None:
+            fight["quest_id"] = result_state.get("quest_id")
+        if result_state.get("party") and not fight["party"]:
+            fight["party"] = _clean_party_names(result_state.get("party"))
+    elif name in ("select_servant", "tap") and isinstance(result_state, dict):
+        picked = None
+        if isinstance(result_state.get("indexed_click"), dict) and result_state["indexed_click"].get("kind") == "servant":
+            picked = result_state["indexed_click"].get("name")
+        elif isinstance(result_state.get("learned_template"), dict) and result_state["learned_template"].get("kind") == "servant":
+            picked = result_state["learned_template"].get("name")
+        if picked:
+            for clean in _clean_party_names([picked]):
+                if clean not in fight["party"] and len(fight["party"]) < 6:
+                    fight["party"].append(clean)
+    elif name in ("select_ce", "list_ces", "list_ce_index", "record_ce_template"):
+        fight["checked_ce"] = True
+    elif name == "act":
+        cmd = str(args.get("command") or "")
+        if "o" in cmd.lower():
+            fight["used_spells"] = True
+    elif name in ("farm_battle", "execute_enemy_script", "execute_turn_script"):
+        label = args.get("script_id") or args.get("skill_command") or name
+        if label not in fight["scripts_used"]:
+            fight["scripts_used"].append(str(label))
+
+    if isinstance(result_state, dict) and isinstance(result_state.get("battle"), dict):
+        b = result_state["battle"]
+        servants = b.get("servants")
+        if isinstance(servants, dict):
+            fight["max_field_servants"] = max(fight["max_field_servants"], len(servants))
+        try:
+            w = int(b.get("wave") or 0)
+            t = int(b.get("turn_in_wave") or 0)
+            fight["max_wave"] = max(fight["max_wave"], w)
+            fight["max_turn_in_wave"] = max(fight["max_turn_in_wave"], t)
+            if w > 0 and t > 0:
+                wm = fight.setdefault("wave_max_turns", {})
+                wm[str(w)] = max(int(wm.get(str(w), 0)), t)
+                fight["observed_total_turns"] = sum(int(v) for v in wm.values())
+        except (TypeError, ValueError):
+            pass
+
+
+_SIX_SERVANT_CLAIM_RE = re.compile(
+    r"(?:我方|本场|当前|这次|这局|队伍|全队|满编|总计|共)\s*(?:6|六)\s*(?:名|位|人|个)(?:从者|英灵|成员|队|编队)?"
+    r"|(?:6|六)\s*(?:名|位|人|个)\s*(?:从者|英灵|成员|人队|人编队|编队)"
+    r"|\b3\s*\+\s*3\b|our\s+6\s+servants|\b6[-\s]?member\b",
+    re.IGNORECASE,
+)
+
+_CLEAR_TURN_CLAIM_RE = re.compile(
+    r"(?<!\d)(\d{1,3})(?!\d)\s*(?:回合|T\b)\s*(?:通关|击败|击破|清场|结束|打完|完成|胜出|取胜|拿下)"
+    r"|(?:已通关|通关|CLEARED|实战流程|总回合|共耗时|总计|历时)[^\n]{0,40}?(?<!\d)(?<!第)(?<!剩余)(?<!T)(\d{1,3})(?!\d)\s*回合",
+    re.IGNORECASE,
+)
+
+_NO_CE_SLOT_CLAIM_RE = re.compile(
+    r"(?:无礼装槽|没有礼装槽|没有礼装格|无礼装格|礼装槽锁定|禁止礼装|禁用礼装|不可装备礼装|无法装礼装)",
+    re.IGNORECASE,
+)
+
+_NO_CONTINUE_ALL_CLAIM_RE = re.compile(
+    r"(?:全程|全部|均|所有战斗)[^\n]{0,10}(?:无续关|未用灵脉石|未使用灵脉石|无道具通关)",
+    re.IGNORECASE,
+)
+
+
+def _extract_claimed_clear_turns(text: str) -> list[int]:
+    out: list[int] = []
+    for m in _CLEAR_TURN_CLAIM_RE.finditer(str(text or "")):
+        raw = m.group(1) or m.group(2)
+        if not raw:
+            continue
+        try:
+            n = int(raw)
+        except ValueError:
+            continue
+        if 1 <= n <= 200 and n not in out:
+            out.append(n)
+    return out
+
+
+def _audit_quest_guide_args(args: dict, ledger: dict) -> tuple[dict, list[str]]:
+    """Cross-check LLM-provided learn_quest_guide args against objective run_ledger facts.
+
+    Returns (patched_args, fact_warnings). Prevents unverified guesses (hallucinated turn counts,
+    unverified "no CE slot" claims, or leyline-stone continues marked verified=True) from
+    polluting quest_guides.json.
+    """
+    patched = dict(args)
+    ref = ledger.get("last_active_fight") or ledger.get("current_fight") or {}
+    warnings: list[str] = list(patched.get("fact_warnings") or [])
+
+    continues = int(ref.get("continues") or 0)
+    used_spells = bool(ref.get("used_spells"))
+    if continues > 0:
+        patched["used_continue"] = True
+        patched["verified"] = False
+        warnings.append(f"程序观测本场发生 {continues} 次全灭续关（withdraw→battle），已强制设为 verified=false")
+    if used_spells:
+        patched["used_spells"] = True
+        patched["verified"] = False
+        warnings.append("程序观测本场使用了令咒，已强制设为 verified=false")
+
+    observed_turns = int(ref.get("observed_total_turns") or ref.get("max_turn_in_wave") or 0)
+    if observed_turns > 0:
+        claimed = _extract_claimed_clear_turns(str(patched.get("turn_notes") or ""))
+        bad_claims = [c for c in claimed if abs(c - observed_turns) >= 3]
+        if bad_claims:
+            patched["verified"] = False
+            warnings.append(
+                f"turn_notes 声称 {bad_claims} 回合通关，但程序实际观测本场总回合为 {observed_turns} 回合"
+            )
+
+    if not ref.get("checked_ce"):
+        blob = " ".join(
+            [str(patched.get("turn_notes") or "")]
+            + [str(x) for x in (patched.get("gimmicks") or [])]
+            + [str(x) for x in (patched.get("party_plan") or [])]
+        )
+        if _NO_CE_SLOT_CLAIM_RE.search(blob):
+            patched["verified"] = False
+            warnings.append("攻略声称无礼装槽/禁礼装，但本场未调用 list_ces/select_ce 核实，已降级为 unverified")
+
+    if warnings:
+        # Deduplicate preserving order
+        seen: set[str] = set()
+        deduped = []
+        for w in warnings:
+            if w not in seen:
+                seen.add(w)
+                deduped.append(w)
+        patched["fact_warnings"] = deduped
+    return patched, list(patched.get("fact_warnings") or [])
+
+
+def _validate_final_report(final_text: str, ledger: dict) -> list[str]:
+    """Deterministic guard for Issue 2 (final-report context confusion & hallucinated facts).
+
+    Checks the model's final report against observed ground-truth fight facts:
+      1. Claims a 6-servant party when the latest active fight had 1..3 explicitly recorded members.
+         (Never infers <=3 total party size from max_field_servants because FGO always displays
+         at most 3 frontline field slots even for a real 6-servant party.)
+      2. Mentions servant names that belonged exclusively to an earlier fight's party and
+         never appeared in the latest active fight's party.
+      3. Claims a clear turn count exceeding every observed fight's total turns by >= 3 turns
+         (e.g. claiming 23 turns when actual observed fights were 15 and 18 turns).
+      4. Claims "all fights had zero continues" when any observed fight recorded continues > 0.
+    """
+    issues: list[str] = []
+    ref = ledger.get("last_active_fight") or ledger.get("current_fight") or {}
+    party = list(ref.get("party") or [])
+    party_count = len(party)
+
+    if 0 < party_count <= 3 and _SIX_SERVANT_CLAIM_RE.search(final_text):
+        issues.append(
+            f"终报声称有 6 名从者，但本场实际记录编队仅 {party_count} 人：{party}"
+        )
+
+    if party:
+        cur_lower = {p.casefold() for p in party}
+        stale_hits = []
+        for old_name in ledger.get("previous_party_names") or []:
+            if len(old_name) < 2:
+                continue
+            if old_name.casefold() in cur_lower:
+                continue
+            if old_name.casefold() in final_text.casefold():
+                stale_hits.append(old_name)
+        if stale_hits:
+            issues.append(
+                f"终报提及了上一场旧队伍的从者 {stale_hits}，但本场实际队伍为 {party}"
+            )
+
+    fights: list[dict] = list(ledger.get("completed_fights") or [])
+    cur = ledger.get("current_fight")
+    if isinstance(cur, dict) and (cur.get("observed_total_turns") or cur.get("max_turn_in_wave")):
+        fights.append(cur)
+    if not fights and isinstance(ref, dict) and (ref.get("observed_total_turns") or ref.get("max_turn_in_wave")):
+        fights.append(ref)
+
+    observed_list = [
+        int(f.get("observed_total_turns") or f.get("max_turn_in_wave") or 0)
+        for f in fights
+        if int(f.get("observed_total_turns") or f.get("max_turn_in_wave") or 0) > 0
+    ]
+    if observed_list:
+        max_obs = max(observed_list)
+        claimed = _extract_claimed_clear_turns(final_text)
+        overclaimed = [c for c in claimed if c >= max_obs + 3]
+        if overclaimed:
+            issues.append(
+                f"终报声称 {overclaimed} 回合通关，但程序实际观测各场总回合为 {observed_list}（最高 {max_obs} 回合）"
+            )
+
+    total_continues = sum(int(f.get("continues") or 0) for f in fights)
+    if total_continues > 0 and _NO_CONTINUE_ALL_CLAIM_RE.search(final_text):
+        issues.append(
+            f"终报声称全程无续关，但程序实际观测到 {total_continues} 次全灭续关（withdraw→battle）"
+        )
+    return issues
+
+
+def _format_verified_summary(ledger: dict, total_steps: int) -> str:
+    ref = ledger.get("last_active_fight") or ledger.get("current_fight") or {}
+    lines = [
+        "【程序核验摘要】",
+        f"- 累计通关结算：{ledger.get('total_clears', 0)} 次 | 累计步数：{total_steps} 步 | 使用苹果：{ledger.get('apples_used', 0)} 个",
+    ]
+    completed = list(ledger.get("completed_fights") or [])
+    for idx, f in enumerate(completed, 1):
+        obs_t = int(f.get("observed_total_turns") or f.get("max_turn_in_wave") or 0)
+        obs_w = int(f.get("max_wave") or 0)
+        cont = int(f.get("continues") or 0)
+        parts = []
+        if f.get("quest_id") is not None:
+            parts.append(f"Quest {f['quest_id']}")
+        if obs_t > 0:
+            parts.append(f"实测 {obs_t} 回合（max_wave={obs_w or 1}）")
+        if cont > 0:
+            parts.append(f"全灭续关 {cont} 次")
+        if f.get("used_spells"):
+            parts.append("使用令咒")
+        if f.get("party"):
+            parts.append(f"登记编队 {len(f['party'])} 人")
+        if parts:
+            lines.append(f"- 已通关场次 #{idx}：" + " | ".join(parts))
+    if not completed:
+        obs_t = int(ref.get("observed_total_turns") or ref.get("max_turn_in_wave") or 0)
+        if obs_t > 0:
+            lines.append(f"- 本场观测回合：最高 {obs_t} 回合（max_wave={ref.get('max_wave') or 1}）")
+    if ref.get("quest_id") is not None:
+        lines.append(f"- 最近场次 Quest ID：{ref['quest_id']}")
+    if ref.get("party"):
+        lines.append(f"- 本场核验编队（{len(ref['party'])} 人）：{', '.join(ref['party'])}")
+    elif ref.get("max_field_servants"):
+        lines.append(f"- 本场观测场上人数：最多 {ref['max_field_servants']} 人（未调用 prepare_battle 登记完整名单）")
+    if ref.get("scripts_used"):
+        lines.append(f"- 使用内置脚本：{', '.join(ref['scripts_used'])}")
+    if ref.get("continues"):
+        lines.append(f"- 注意：最近场次发生 {ref['continues']} 次全灭续关")
+    if ref.get("used_spells"):
+        lines.append("- 注意：本场使用了令咒")
+    return "\n".join(lines)
+
+
+async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
+    from . import enemy_index, script_trace, server
+    from . import windows_actions as wa
+
+    # Always start a task with clean per-battle context (prevents stale _brief bleed).
+    server.reset_battle_context(reset_bridge=False)
+
+    prompt = tasks.prompt(task) + "\n\n" + WINDOWS_WORKFLOW_HINT
+    wa.start_session(session_id, prompt)
+    tools_raw = await server.mcp.list_tools()
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description or "",
+                "parameters": t.input_schema or {"type": "object", "properties": {}},
+            },
+        }
+        for t in tools_raw
+        if t.name not in _ADMIN_ONLY_TOOLS
+    ]
+    messages: list = [
+        {"role": "system", "content": _system_prompt()},
+        {"role": "user", "content": prompt},
+    ]
+    max_steps = int(settings.get("max_steps") or 40)
+    apple_limit = task.get("apples")
+    total_usage = 0
+    consecutive_failures = 0
+    total_failures = 0
+    failure_counts: dict[str, int] = {}
+    final = ""
+    budget_used = 0
+    total_steps = 0
+    last_screen = None
+    in_battle_session = False
+    battle_saw_withdraw = False
+    battle_saw_result = False
+    enemy_lookup_miss = None
+    pending_enemy_save = None
+    clear_epoch = 0
+    battle_settled_in_epoch = False
+    last_auto_candidate_id: str | None = None
+    report_retries = 0
+    battle_trace = script_trace.new_trace(
+        start_step=0, clear_epoch=0, task_title=str(task.get("title") or "")
+    )
+    run_ledger: dict = {
+        "total_clears": 0,
+        "apples_used": 0,
+        "completed_fights": [],
+        "previous_party_names": [],
+        "current_fight": _new_fight_facts(0),
+        "last_active_fight": None,
+    }
+    auto_candidates: list[dict] = []
+    auto_extraction_errors: list[str] = []
+    auto_notice: str | None = None
+
+    while budget_used < max_steps:
+        budget_used += 1
+        total_steps += 1
+        step = total_steps
+        reply = _chat(settings, messages, tools)
+        choices = reply.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"LLM API 没有 choices：{str(reply)[:500]}")
+        message = choices[0].get("message") or {}
+        content = _assistant_text(message)
+        reasoning = message.get("reasoning_content") or ""
+        if isinstance(reasoning, list):
+            reasoning = "\n".join(str(x.get("text") if isinstance(x, dict) else x) for x in reasoning)
+        if reasoning and str(reasoning).strip():
+            wa.append_event({"kind": "think", "text": str(reasoning)[:wa.MAX_TEXT]})
+        if content.strip():
+            wa.append_event({"kind": "say", "text": content[:wa.MAX_TEXT]})
+        tool_calls = message.get("tool_calls") or []
+        usage = reply.get("usage") or {}
+        try:
+            total_usage += int(usage.get("total_tokens") or 0)
+        except (TypeError, ValueError):
+            pass
+
+        assistant: dict = {"role": "assistant", "content": content if content else None}
+        if reasoning:
+            assistant["reasoning_content"] = reasoning
+        if tool_calls:
+            assistant["tool_calls"] = tool_calls
+        messages.append(assistant)
+
+        if not tool_calls:
+            candidate_final = content.strip()
+            if not candidate_final:
+                raise RuntimeError(f"LLM API 返回空回复（finish_reason={choices[0].get('finish_reason')}）")
+            # Deterministic Issue 2 check before accepting the final report.
+            violations = _validate_final_report(candidate_final, run_ledger)
+            if violations and report_retries < 1:
+                report_retries += 1
+                ref = run_ledger.get("last_active_fight") or run_ledger.get("current_fight") or {}
+                correction = (
+                    "【系统终报核验拦截】检测到你的最终报告与本场程序记录的客观事实矛盾：\n- "
+                    + "\n- ".join(violations)
+                    + "\n本场权威核验事实："
+                    + json.dumps(ref, ensure_ascii=False)
+                    + "\n请严格依据本场事实重写简短终报，不要混入上一场或旧笔记中的从者名单与人数。"
+                )
+                wa.append_event({"kind": "say", "text": correction})
+                messages.append({"role": "user", "content": correction})
+                continue
+            final = candidate_final
+            break
+
+        image_parts: list = []
+        game_action_used_this_turn = False
+        for tc in tool_calls:
+            tc_id = tc.get("id") or f"call_{step}"
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "")
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if not isinstance(args, dict):
+                    args = {}
+            except json.JSONDecodeError:
+                args = {}
+                wa.append_event({"kind": "result", "id": tc_id, "text": f"invalid JSON arguments: {raw_args}",
+                                 "error": True})
+                messages.append({"role": "tool", "tool_call_id": tc_id,
+                                 "content": f"ERROR: arguments were not valid JSON: {raw_args}"})
+                continue
+
+            # Hard rule: execute at most ONE live game-action tool per LLM turn.
+            if name in _GAME_ACTION_TOOLS:
+                if game_action_used_this_turn:
+                    skip_msg = (
+                        f"SKIPPED {name}: call at most ONE game-action tool per turn; "
+                        "read the fresh screenshot before deciding your next game action."
+                    )
+                    wa.append_event({"kind": "result", "id": tc_id, "text": skip_msg, "error": False})
+                    messages.append({"role": "tool", "tool_call_id": tc_id, "content": skip_msg})
+                    continue
+                game_action_used_this_turn = True
+
+            # Hard deterministic apple-budget guard.
+            if name == "refill_ap" and apple_limit is not None:
+                if run_ledger["apples_used"] >= int(apple_limit):
+                    deny = (
+                        f"ERROR: apple budget reached (used {run_ledger['apples_used']} / "
+                        f"limit {int(apple_limit)}). Stop farming and write the final report; "
+                        "do not spend more apples or Saint Quartz."
+                    )
+                    wa.append_event({"kind": "result", "id": tc_id, "text": deny, "error": True})
+                    messages.append({"role": "tool", "tool_call_id": tc_id, "content": deny})
+                    continue
+
+            guide_audit_warnings: list[str] = []
+            if name == "learn_quest_guide":
+                args, guide_audit_warnings = _audit_quest_guide_args(args, run_ledger)
+
+            wa.append_event({"kind": "call", "id": tc_id, "tool": name, "args": args})
+            try:
+                result = await server.mcp.call_tool(name, args)
+                text, images = _mcp_parts(result)
+                is_error = bool(getattr(result, "is_error", False))
+            except Exception as exc:
+                text = f"TOOL ERROR {type(exc).__name__}: {exc}"
+                images, is_error = [], True
+            if guide_audit_warnings and not is_error:
+                warn_suffix = "\n【攻略核验提醒】" + "；".join(guide_audit_warnings)
+                text = (text or "") + warn_suffix
+            wa.append_event({"kind": "result", "id": tc_id, "text": text[:wa.MAX_TEXT], "error": is_error})
+            out = text[:MAX_TOOL_TEXT] or "(no text)"
+            if is_error:
+                out = "ERROR: " + out
+            messages.append({"role": "tool", "tool_call_id": tc_id, "content": out})
+            for url in images:
+                image_parts.append({"type": "image_url", "image_url": {"url": url}})
+
+            if is_error:
+                consecutive_failures += 1
+                total_failures += 1
+                signature = (text or "")[:180].strip().lower()
+                failure_counts[signature] = failure_counts.get(signature, 0) + 1
+                if (consecutive_failures >= 5 or failure_counts[signature] >= 3
+                        or total_failures >= 20):
+                    reason = (text or "unknown tool error")[:300].replace("\n", " ")
+                    note = (f"已熔断：连续 {consecutive_failures} 次工具失败，"
+                            f"同一错误出现 {failure_counts[signature]} 次，累计失败 {total_failures} 次。"
+                            "已停止重试，请检查模拟器/ADB连接后重新提交任务。")
+                    wa.append_event({"kind": "say", "text": note + " 最后错误：" + reason})
+                    raise RuntimeError(note + " 最后错误：" + reason)
+                continue
+
+            consecutive_failures = 0
+            if name == "refill_ap":
+                run_ledger["apples_used"] += 1
+
+            try:
+                result_state = json.loads(text)
+            except (json.JSONDecodeError, TypeError):
+                result_state = None
+            new_screen = result_state.get("screen") if isinstance(result_state, dict) else None
+
+            if new_screen == "battle":
+                if battle_saw_withdraw and in_battle_session:
+                    run_ledger["current_fight"]["continues"] += 1
+                battle_settled_in_epoch = False
+                last_auto_candidate_id = None
+                in_battle_session = True
+                battle_saw_withdraw = False
+            elif new_screen == "cards" or name in ("act", "open_cards", "play_cards"):
+                if battle_saw_withdraw and in_battle_session:
+                    run_ledger["current_fight"]["continues"] += 1
+                in_battle_session = True
+                battle_saw_withdraw = False
+            elif new_screen == "withdraw":
+                battle_saw_withdraw = True
+            if isinstance(result_state, dict) and result_state.get("saw_result"):
+                battle_saw_result = True
+
+            _update_fight_facts(run_ledger["current_fight"], name, args, result_state, text)
+            if run_ledger["current_fight"]["party"]:
+                server.set_active_party(run_ledger["current_fight"]["party"])
+            if (run_ledger["current_fight"]["party"]
+                    or run_ledger["current_fight"]["max_field_servants"] > 0
+                    or run_ledger["current_fight"]["scripts_used"]):
+                run_ledger["last_active_fight"] = dict(run_ledger["current_fight"])
+
+            script_trace.observe(battle_trace, step=step, tool=name, args=args,
+                                 result_state=result_state, text=text, error=False)
+
+            # Backfill metadata from record_flow_index into the just-extracted candidate
+            # (fixes the timing gap where advance->repeat already cleared battle_trace).
+            if name == "record_flow_index" and last_auto_candidate_id:
+                try:
+                    enemy_index.enrich_script(
+                        last_auto_candidate_id,
+                        party=args.get("party"),
+                        ces=args.get("ces"),
+                        support_criteria=args.get("support"),
+                        mystic_code=args.get("mystic_code"),
+                        quest_id=args.get("quest_id"),
+                        notes=args.get("note"),
+                    )
+                except Exception:
+                    pass
+
+            clear_count = _detect_settlement(
+                name,
+                args,
+                text,
+                result_state,
+                in_battle_session=in_battle_session,
+                battle_saw_withdraw=battle_saw_withdraw,
+                battle_saw_result=battle_saw_result,
+                manual_actions=script_trace.manual_action_count(battle_trace),
+                battle_settled_in_epoch=battle_settled_in_epoch,
+            )
+
+            if name in ("lookup_enemy_scripts", "select_quest_script"):
+                if isinstance(result_state, dict):
+                    if name == "lookup_enemy_scripts" and int(result_state.get("count") or 0) == 0:
+                        enemy_lookup_miss = str(args.get("shape") or "unknown")
+                    elif name == "select_quest_script" and not result_state.get("can_run_full_script"):
+                        if args.get("shape"):
+                            enemy_lookup_miss = str(args.get("shape"))
+            if name in ("save_enemy_script", "update_and_optimize_script"):
+                enemy_lookup_miss = None
+                pending_enemy_save = None
+            if clear_count and enemy_lookup_miss:
+                pending_enemy_save = enemy_lookup_miss
+
+            if clear_count:
+                battle_settled_in_epoch = True
+                in_battle_session = False
+                battle_saw_withdraw = False
+                battle_saw_result = False
+                budget_used = 0
+                run_ledger["total_clears"] += int(clear_count)
+                run_ledger["current_fight"]["clears"] += int(clear_count)
+                finished_fight = dict(run_ledger["current_fight"])
+                run_ledger["completed_fights"].append(finished_fight)
+                run_ledger["last_active_fight"] = finished_fight
+                for pname in finished_fight.get("party") or []:
+                    if pname not in run_ledger["previous_party_names"]:
+                        run_ledger["previous_party_names"].append(pname)
+
+                # Clear stale module-level _brief between fights so old rosters do not bleed.
+                server.reset_battle_context(reset_bridge=False)
+
+                wa.append_event({"kind": "say", "text": (
+                    f"已确认通关结算（{clear_count} 次）：步数预算清零，"
+                    f"下一次本重新获得 {max_steps} 步。已累计执行 {total_steps} 步。")})
+
+                if (name in ("advance", "play_cards", "record_flow_index")
+                        and script_trace.manual_action_count(battle_trace) > 0):
+                    try:
+                        learned = script_trace.persist_candidate(battle_trace)
+                        last_auto_candidate_id = learned.get("id")
+                        auto_candidates.append(learned)
+                        wa.append_event({"kind": "say", "text": (
+                            f"已自动提炼候选脚本 {learned.get('id')}（tier={learned.get('tier')}, "
+                            f"{learned.get('candidate_kind')}, {learned.get('turn_count')}回合）；"
+                            "候选不会直接替代 verified。")})
+                        auto_notice = (
+                            f"【自动提炼】已把本轮手动通关轨迹自动存为候选脚本 "
+                            f"{learned.get('id')}（tier=candidate, {learned.get('candidate_kind')}, "
+                            f"{learned.get('turn_count')}回合）。若已确认比现有方案更优，可调用 "
+                            "update_and_optimize_script 升级；否则无需重复 save_enemy_script。"
+                        )
+                        pending_enemy_save = None
+                        enemy_lookup_miss = None
+                    except Exception as exc:
+                        reason = f"{type(exc).__name__}: {exc}"
+                        auto_extraction_errors.append(reason)
+                        wa.append_event({"kind": "say", "text": "自动提炼候选脚本失败：" + reason})
+                        auto_notice = f"【自动提炼失败】{reason}。请按原流程手动 save_enemy_script / update_and_optimize_script。"
+
+                clear_epoch += int(clear_count or 1)
+                run_ledger["current_fight"] = _new_fight_facts(clear_epoch)
+                battle_trace = script_trace.new_trace(
+                    start_step=total_steps + 1, clear_epoch=clear_epoch,
+                    task_title=str(task.get("title") or ""))
+                # Explicit battle boundary in conversation history (Issue 2 guard) + walkthrough prompt.
+                guide_hint = (
+                    "若本关属于主线/高难首通（即使 Atlas 尚无 quest_id），请调用 "
+                    "learn_quest_guide(quest_name=..., gimmicks=..., counters=..., outcome='cleared') "
+                    "把本战机制与解法沉淀到结构化攻略库。"
+                )
+                boundary = (
+                    f"--- [场次 #{clear_epoch} 已结算（累计 {run_ledger['total_clears']} 次）；"
+                    "后续进入新战斗将重新核验编队与状态，严禁把前一场队伍混入新场报告] ---\n"
+                    + guide_hint
+                )
+                auto_notice = (auto_notice + "\n" + boundary) if auto_notice else boundary
+
+            if new_screen:
+                last_screen = new_screen
+
+        if image_parts:
+            _drop_old_screenshots(messages)
+            messages.append({
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            f"Latest screenshot(s) returned by the tool call(s) above (step {step}). "
+                            "Older screenshots are omitted from context; local index copies remain on disk."
+                        ),
+                    }
+                ] + image_parts,
+            })
+        if auto_notice:
+            messages.append({"role": "user", "content": auto_notice})
+            auto_notice = None
+        if pending_enemy_save:
+            messages.append({"role": "user", "content": (
+                f"【系统强制下一步】敌阵 shape={pending_enemy_save} 尚无可复用脚本，而本次已经确认通关。"
+                "请先调用 update_and_optimize_script(...) 或 save_enemy_script(...) 写入敌阵索引后再继续。")})
+            wa.append_event({"kind": "say", "text": (
+                f"提醒：敌阵 {pending_enemy_save} 首次通关，下一步须先写入敌阵索引。")})
+            pending_enemy_save = None
+
+    if budget_used >= max_steps and not final:
+        last_rec = next((r for r in reversed(battle_trace.get("records", []))
+                         if r.get("command")), {})
+        error = RuntimeError(f"达到单次结算步数预算 {max_steps}（累计已执行 {total_steps} 步，"
+                             "尚未确认通关结算），模型仍未给出最终回复")
+        error.failure_kind = "out_of_budget"
+        error.failure = {"kind": "out_of_budget", "step_index": total_steps,
+                         "screen": last_screen, "wave": last_rec.get("pre_wave"),
+                         "turn": last_rec.get("pre_turn"), "command": last_rec.get("command")}
+        raise error
+
+    summary_block = _format_verified_summary(run_ledger, total_steps)
+    full_report = (final + "\n\n" + summary_block).strip()
+    return {
+        "status": "done",
+        "finished": time.time(),
+        "exit": 0,
+        "report": full_report[:20000],
+        "turns": total_steps,
+        "session": session_id,
+        "error": None,
+        "usage_tokens": total_usage,
+        "auto_candidates": auto_candidates,
+        "auto_extraction_errors": auto_extraction_errors,
+        "run_ledger": {
+            "total_clears": run_ledger["total_clears"],
+            "apples_used": run_ledger["apples_used"],
+            "last_active_fight": run_ledger["last_active_fight"],
+        },
+    }
+
+
+def run_task(task: dict) -> dict:
+    """Run one queue task through the configured OpenAI-compatible model API (no DSH)."""
+    started = time.time()
+    session_id = "api-" + uuid.uuid4().hex[:12]
+    tasks.update(task["id"], status="running", started=started, session=session_id)
+    try:
+        settings = load_settings()
+        _configure_game_env()
+        fields = asyncio.run(_run_task_async(task, settings, session_id))
+    except Exception as exc:
+        failure = getattr(exc, "failure", None)
+        fields = {"status": "failed", "finished": time.time(), "exit": None, "report": "",
+                  "session": session_id, "error": f"{type(exc).__name__}: {exc}"[:4000], "turns": 0,
+                  "log": None, "failure_kind": getattr(exc, "failure_kind", "exception"),
+                  "failure": failure}
+        try:
+            from . import windows_actions as wa
+            wa.append_event({"kind": "say", "text": "错误：" + str(exc)[:2000]})
+        except Exception:
+            pass
+    tasks.update(task["id"], **fields)
+    return fields
+
+
+def main() -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    STATE_FILE.write_text(json.dumps({"status": "running", "pid": os.getpid(), "started": started}, ensure_ascii=False),
+                          encoding="utf-8")
+    try:
+        while True:
+            task = next((t for t in tasks.load() if t["status"] == "queued"), None)
+            if task is None:
+                break
+            try:
+                run_task(task)
+            except Exception as exc:
+                tasks.update(task["id"], status="failed", finished=time.time(),
+                             error=f"{type(exc).__name__}: {exc}")
+    finally:
+        try:
+            PID_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        STATE_FILE.write_text(json.dumps({"status": "idle", "finished": time.time()}, ensure_ascii=False),
+                              encoding="utf-8")
+
+
+def _pid_alive(pid: int) -> bool:
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel32.CloseHandle(handle)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    except Exception:
+        return False
+
+
+def is_running() -> bool:
+    try:
+        pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    if _pid_alive(pid):
+        return True
+    try:
+        PID_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return False
+
+
+def start() -> int:
+    """Start the hidden worker process; returns its PID. Caller should check is_running first."""
+    if is_running():
+        raise RuntimeError("the Windows queue runner is already running")
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log = LOG_DIR / f"queue-runner-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PROJECT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    command = ([sys.executable, "--worker"] if getattr(sys, "frozen", False)
+               else [sys.executable, "-m", "fgo_agent.windows_runner"])
+    with open(log, "a", encoding="utf-8") as handle:
+        proc = subprocess.Popen(command, cwd=str(PROJECT),
+                                env=env, stdout=handle, stderr=handle, creationflags=flags)
+    time.sleep(0.3)
+    return proc.pid
+
+
+def stop() -> None:
+    try:
+        pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    try:
+        PID_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    main()
