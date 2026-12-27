@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
-from . import tasks
+from . import fact_check, tasks
 from .llm_settings import load_settings
 from .runtime_profile import DATA as PROFILE_DATA
 
@@ -58,14 +58,21 @@ _GAME_ACTION_TOOLS = frozenset({
 
 WINDOWS_WORKFLOW_HINT = """
 Windows 执行闭环（精简版，与 CLAUDE.md 一致，不冲突）：
-1. 脚本优先（强制）：进关卡或配队前，先调 `select_quest_script(quest_id, quest_name, shape, hp_per_wave)`；
-   若返回 `can_run_full_script=true`，直接按其编队/助战进战斗并调对应内置脚本器（`farm_battle` / `execute_enemy_script`），禁止逐回合手操。
+1. 脚本优先与固定攻略检索顺序（强制）：进关卡或配队前，先调 `select_quest_script(quest_id, quest_name, shape, hp_per_wave)`；
+   - 若返回 `can_run_full_script=true`，直接按其编队/助战进战斗并调对应内置脚本器（`farm_battle` / `execute_enemy_script`），禁止逐回合手操。
+   - 若返回无可用脚本（`can_run_full_script=false`），必须按固定顺序查攻略后再配队：
+`lookup_quest_guide(...)` → 读取游戏内「攻略提示」→ **`lookup_web_guide(quest_name=..., chapter=..., enemy_class=..., hp_per_wave=...)`**（优先日服 AppMedia / GameWith / Kamigame 与 Mooncell，国服进度慢日服一年；查终章/新本必传章节、敌方职阶与 HP 避免搜到第一部旧冬木。GameWith 有具体机制/整体宝具清杂打法，也可用 direct_url 直接抓已知文章）→ 再配队。取不到外部攻略须如实说明，禁止假装看过。
 2. 从者养成刷本：用户给出养成目标或缺少素材时，先调 `plan_upgrade_farming(...)`（需要保存目标先调 `set_upgrade_targets`），按其推荐的刷本顺序与已有脚本执行。
-3. 编队索引选队：需要组队时先调 `select_formation_script(...)` 从已有编队/模板/敌阵索引中选已持有从者的队伍，其次再 `bond_fill` + `prepare_battle`。
-4. 主线推进与攻略学习：无脚本的主线/高难先 `lookup_quest_guide` + `scout_quest` + `prepare_battle`（必要时调 `plan_battle` 推理），打完后无论 Atlas 是否有 `quest_id` 都要用 `learn_quest_guide(quest_name=..., gimmicks=..., counters=..., outcome="cleared")` 沉淀机制与倍率；注意：使用灵脉石/令咒续关的通关严禁传 `verified=true`，且回合数必须以程序实测 `turn_in_wave` 为准；若摸索出更优/更快稳定轴，调 `update_and_optimize_script` 自动更新脚本库。
-5. 自动学习模板、职阶纠错与配礼装核实：`select_servant` / `select_ce` 返回 `learning_armed` 时，直接手动点击目标卡面（礼装再点右下「决定」）即可自动录模板；落盘后立刻核对编队槽位是否真是目标从者，若点错（如把剑士点成狂阶）必须立刻调用 `delete_template(template_id=...)` 删除错误模板并换回克制职阶从者，绝不将错就错带着非克制从者进本。编队界面看到空白礼装槽且 COST 允许时，严禁凭上一关笔记主观猜测“无礼装槽/特殊编队禁礼装”，必须至少点击一次空白槽核实或读到明确禁用文字，否则必须配齐礼装。
-6. 安全回体与换人规则：遇到 `ap_refill` 画面时，一律调用 `refill_ap(apple="gold"|"silver"|"bronze"|"copper")`，严禁裸 `tap` 圣晶石，并遵守本次任务的苹果上限。战斗中用换人 `x` 时，若后排已有替补上过场，剩余候补会左移到第 1 位（用 `x11` 而非空位 `x13`）。
-7. 单步操作与终报核验：每轮只调用 1 个游戏操作工具；写最终报告/笔记前核对最新截图、本场实际编队与程序观测回合数，只列本场真实上场的从者与真实回合数，绝不混用上一场或旧笔记的队伍与数字。
+3. 从者战术摘要、色卡配合与编队登记：需要组队时先调 `select_formation_script(...)` → `team_presets()` / `team_templates()`；配队前调用 `servant_brief(name)` 核对宝具卡色（A/B/Q）、范围、技能引起的宝具形态变化（如 Mélusine S3 变身使宝具从 Arts 单体变为 Buster 全体）以及 OC(+1) 与 NP 充能(+%)的区别。遇到无 Atlas `quest_id` 的终章/活动新本时，**严禁盲目沿用上一关旧编队**，必须调用 `register_party(party=[...], quest_name=..., enemy_classes=[...])` 登记 1–6 号位名单——它会自动完成精准职阶解析、职阶克制评估与 `check_party_synergy` 色卡配合校验（杜绝如梅林 Buster S3 配兽艾蕾 Arts 宝具等错配）。
+4. 卡主权威性、同从者三连与客将防认错：
+   - `open_cards()` 返回的 `battle.servants` → `servants_named` / `servant_name` 以及 `owner_counts` / `same_servant_triple_available`（同从者 ≥3 张可三连+EX）是**唯一权威**，严禁仅凭“卡面看起来像谁”覆盖结构化结果；换队、通关或撤退后旧队名缓存立即失效，新战斗必须重新 `register_party(...)`。
+   - 看到「客将从者 / NPC」不显示本名时，直接把屏幕宝具名（如「灼烧殆尽的炎笼」）传给 `lookup_servant("<宝具名>")` 反查真实从者，绝不凭旧笔记猜名。
+5. 自动学习模板、职阶纠错与配礼装核实：`select_servant` / `select_ce` 返回 `learning_armed` 时，直接手动点击目标卡面即可自动录模板；落盘后立刻核对编队槽位是否真是目标从者，点错必须立刻 `delete_template(template_id=...)` 删除并重选。看到空白礼装槽且 COST 允许时，严禁凭旧笔记猜“无礼装槽”，必须至少点击一次核实。
+6. 安全回体、续关硬预算与残局评估解耦：
+   - 遇到 `ap_refill` 一律调用 `refill_ap(...)`（严禁圣晶石）。
+   - **灵脉石硬预算与残局撤退彻底解耦**：保留任务 `max_continues` 硬预算（不自动使用灵脉石），但**绝不因不依赖灵脉石就在残局不试先撤**！≤2–3 人残兵或打算菜单撤退前，**必须先调用 `evaluate_endgame(...)`**（并按需用 `estimate_np_damage`）逐项核查我方剩余 HP/NP、Mash 减伤/对肃正防御/无敌/毅力、御主技能、同从者三连与敌方下回合动作并实际尝试；仅当证明确无胜线或已达预算/时间上限时才可撤退。
+   - 打完或撤退后均应调用 `learn_quest_guide(...)` 沉淀机制：干净通关填 `outcome="cleared"`；依赖续关严禁标 `verified=true`；撤退失败填 `outcome="retreat"` 与 `tried_endgame=true/false` 沉淀失败教训与陷阱。换人 `x` 时后排替补左移至 1 号位（如 `x11`）。
+7. 单步操作、目标坚守与终报核验：每轮只调用 1 个游戏操作工具；`set_goal` 仅记录阶段下一步，**绝不能用“停在本关/下次再打”覆盖用户长期目标（如“推进主线直到 AP 用完”）**；写终报前核对本场实际编队、真实从者身份与程序实测回合数，未满足任务目标（如仍有充足 AP 且未通关、无硬 blocker）时不得擅自收工。**绝不得为了满足 AP<25 改刷种火/强化/宝物库等非主线关卡凑指标；当前主线关卡确实打不过时，如实报告 blocker（会被标 blocked），不要把非主线通关当作主线进度。**
 """
 
 
@@ -226,26 +233,37 @@ def _detect_settlement(
     battle_saw_result: bool,
     manual_actions: int,
     battle_settled_in_epoch: bool,
+    battle_saw_menu_retreat: bool = False,
 ) -> int:
     """Determine confirmed clear count for a successful tool call.
 
-    Persists across intermediate ``screen="unknown"`` / ``"loading"`` frames between
-    ``play_cards`` and ``advance -> menu`` (story/boss quests have no Repeat button),
-    while refusing to treat a withdraw/defeat return to ``menu`` as a clear.
+    P0-1 invariant: returning to ``menu`` / ``ap_refill`` requires positive settlement
+    proof (``new_screen == "repeat"``, ``battle_saw_result``, ``saw_result_now``, or an
+    explicit reward/result screen). Having ``manual_actions > 0`` alone NEVER proves a
+    clear — in-battle menu retreats (战斗菜单 -> 撤退 -> 决定 -> 关闭 -> menu) have
+    ``manual_actions > 0``, ``battle_saw_withdraw=False``, and ``saw_result=False``.
     """
+    _ = manual_actions  # kept in signature for backwards compatibility; never implies a clear
     clear_count = _settlement_from_tool(name, args, text)
     new_screen = result_state.get("screen") if isinstance(result_state, dict) else None
     saw_result_now = bool(isinstance(result_state, dict) and result_state.get("saw_result"))
     has_battle_state = bool(isinstance(result_state, dict) and result_state.get("battle"))
+    positive_settlement = (
+        new_screen == "repeat"
+        or battle_saw_result
+        or saw_result_now
+        or new_screen in ("result", "bond", "exp", "drop")
+    )
 
     if (
         not clear_count
         and in_battle_session
         and not battle_saw_withdraw
-        and name in ("play_cards", "advance")
+        and not battle_saw_menu_retreat
+        and name in ("play_cards", "advance", "tap", "look")
         and new_screen in ("menu", "repeat", "ap_refill")
         and not has_battle_state
-        and (new_screen == "repeat" or battle_saw_result or saw_result_now or manual_actions > 0)
+        and positive_settlement
     ):
         clear_count = 1
 
@@ -278,6 +296,7 @@ def _new_fight_facts(epoch: int) -> dict:
     return {
         "epoch": epoch,
         "quest_id": None,
+        "quest_name": "",
         "party": [],
         "max_field_servants": 0,
         "max_wave": 0,
@@ -308,9 +327,11 @@ def _clean_party_names(party: list | None) -> list[str]:
 
 
 def _update_fight_facts(fight: dict, name: str, args: dict, result_state, text: str) -> None:
-    if name in ("prepare_battle", "record_flow_index", "save_enemy_script", "update_and_optimize_script"):
+    if name in ("prepare_battle", "register_party", "record_flow_index", "save_enemy_script", "update_and_optimize_script"):
         if args.get("quest_id") is not None:
             fight["quest_id"] = args.get("quest_id")
+        if args.get("quest_name"):
+            fight["quest_name"] = str(args.get("quest_name"))[:200]
         if args.get("party"):
             fight["party"] = _clean_party_names(args.get("party"))
         if args.get("used_spells"):
@@ -325,6 +346,8 @@ def _update_fight_facts(fight: dict, name: str, args: dict, result_state, text: 
     elif name == "select_quest_script" and isinstance(result_state, dict):
         if result_state.get("quest_id") is not None:
             fight["quest_id"] = result_state.get("quest_id")
+        if args.get("quest_name"):
+            fight["quest_name"] = str(args.get("quest_name"))[:200]
         if result_state.get("party") and not fight["party"]:
             fight["party"] = _clean_party_names(result_state.get("party"))
     elif name in ("select_servant", "tap") and isinstance(result_state, dict):
@@ -364,6 +387,18 @@ def _update_fight_facts(fight: dict, name: str, args: dict, result_state, text: 
                 fight["observed_total_turns"] = sum(int(v) for v in wm.values())
         except (TypeError, ValueError):
             pass
+
+
+_SIDE_QUEST_NAME_RE = re.compile(
+    r"种火|種火|修炼场|修練場|宝物库|宝物庫|强化任务|強化クエスト|强化本|幕间|幕間|"
+    r"每日任务|每日任務|曜日|QP|经验值|経験値|羁绊|絆|フリークエスト|free\s*quest",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_side_quest_name(name: str) -> bool:
+    """Obvious AP-sink/grind quests that are NOT main-story progression."""
+    return bool(_SIDE_QUEST_NAME_RE.search(str(name or "")))
 
 
 _SIX_SERVANT_CLAIM_RE = re.compile(
@@ -447,6 +482,17 @@ def _audit_quest_guide_args(args: dict, ledger: dict) -> tuple[dict, list[str]]:
             patched["verified"] = False
             warnings.append("攻略声称无礼装槽/禁礼装，但本场未调用 list_ces/select_ce 核实，已降级为 unverified")
 
+    id_blob = "\n".join(
+        [str(patched.get("turn_notes") or "")]
+        + [str(x) for x in (patched.get("gimmicks") or [])]
+        + [str(x) for x in (patched.get("counters") or [])]
+        + [str(x) for x in (patched.get("party_plan") or [])]
+    )
+    id_conflicts = fact_check.check_identity_conflicts(id_blob)
+    if id_conflicts:
+        patched["verified"] = False
+        warnings.extend(id_conflicts)
+
     if warnings:
         # Deduplicate preserving order
         seen: set[str] = set()
@@ -457,6 +503,316 @@ def _audit_quest_guide_args(args: dict, ledger: dict) -> tuple[dict, list[str]]:
                 deduped.append(w)
         patched["fact_warnings"] = deduped
     return patched, list(patched.get("fact_warnings") or [])
+
+
+def _resolve_continue_budget(task: dict) -> tuple[int, int]:
+    """Return (task_max_continues, per_fight_max_continues).
+
+    Default policy: at most 1 continue per task and at most 1 per fight (never let the agent
+    chain multiple leyline stones on a bad party). Override with task['max_continues'] or
+    FGO_MAX_CONTINUES (e.g. 0 for strict zero-continue runs).
+    """
+    raw = task.get("max_continues")
+    if raw is None:
+        env_raw = os.environ.get("FGO_MAX_CONTINUES", "").strip()
+        try:
+            task_max = max(0, int(env_raw)) if env_raw else 1
+        except ValueError:
+            task_max = 1
+    else:
+        try:
+            task_max = max(0, int(raw))
+        except (TypeError, ValueError):
+            task_max = 1
+    per_fight_max = min(task_max, 1)
+    return task_max, per_fight_max
+
+
+_WITHDRAW_RETREAT_SCREENS = frozenset({"menu", "support", "repeat", "ap_refill"})
+_MENU_RETREAT_SCREENS = frozenset({"menu", "support", "ap_refill"})
+
+
+def _is_retreat_after_withdraw(new_screen: str | None, in_battle_session: bool,
+                              battle_saw_withdraw: bool) -> bool:
+    """A definite out-of-battle screen after ``withdraw`` means the run retreated (撤退).
+
+    A real continue also passes through unknown/loading, so only these definite
+    out-of-battle screens clear the pending-withdraw marker. Without this, the next fresh
+    battle after a retreat is wrongly counted as a continue (and consumes the hard budget).
+    """
+    return bool(battle_saw_withdraw and in_battle_session
+                and new_screen in _WITHDRAW_RETREAT_SCREENS)
+
+
+def _is_menu_retreat_from_battle(
+    new_screen: str | None,
+    result_state,
+    *,
+    in_battle_session: bool,
+    battle_saw_withdraw: bool,
+    battle_saw_result: bool,
+    clear_count: int = 0,
+) -> bool:
+    """Detect an in-battle menu retreat (战斗菜单 -> 撤退 -> 决定 -> close_dialog -> menu)
+    or any non-settlement exit from an active battle back to menu/support/ap_refill.
+
+    Because ``saw_result`` is False and ``clear_count == 0``, this must clean up battle state,
+    invalidate ``_active_party``, and reset ``battle_trace`` WITHOUT incrementing
+    ``total_clears``, WITHOUT resetting ``budget_used``, and WITHOUT emitting a candidate.
+    """
+    if clear_count > 0 or not in_battle_session or battle_saw_withdraw:
+        return False
+    if new_screen not in _MENU_RETREAT_SCREENS:
+        return False
+    saw_result_now = bool(isinstance(result_state, dict) and result_state.get("saw_result"))
+    has_battle = bool(isinstance(result_state, dict) and result_state.get("battle"))
+    if battle_saw_result or saw_result_now or has_battle:
+        return False
+    return True
+
+
+_GOAL_SPEND_AP_RE = re.compile(
+    r"直到\s*AP\s*(?:用完|耗尽|清零|清完|见底|打完|不够)"
+    r"|清\s*AP|花完\s*AP|刷完\s*AP|用完\s*AP|消耗(?:全部|所有)?\s*AP"
+    r"|spend\s+all\s+ap|until\s+ap\s+(?:is\s+)?(?:empty|out|depleted|exhausted)",
+    re.IGNORECASE,
+)
+_GOAL_ADVANCE_STORY_RE = re.compile(
+    r"推(?:进)?(?:终章|主线|剧情|关卡)|打(?:通|完)(?:终章|主线)|advance\s+story|clear\s+(?:story|main)",
+    re.IGNORECASE,
+)
+_GOAL_RUNS_RE = re.compile(r"(?<!\d)(\d{1,3})\s*(?:把|次|遍|轮)\s*(?:周回|刷本|通关|战斗)")
+_GOAL_AP_THRESHOLD_RE = re.compile(r"AP\s*<\s*(\d{1,3})", re.IGNORECASE)
+_REPORTED_AP_RATIO_RE = re.compile(
+    r"(?:当前|剩余|目前|还有)?\s*AP\s*[:=：为]?\s*(\d{1,4})\s*/\s*(\d{1,4})",
+    re.IGNORECASE,
+)
+_REPORTED_AP_SINGLE_RE = re.compile(
+    r"(?:当前|剩余|目前|还有)\s*AP\s*[:=：为]?\s*(\d{1,4})(?!\s*/)",
+    re.IGNORECASE,
+)
+_AP_EXHAUSTED_RE = re.compile(
+    r"AP\s*不足|体力不足|行动力不足|AP\s*已(?:用完|耗尽|清零|见底)|已达苹果上限"
+    r"|apple\s+budget\s+reached|out\s+of\s+ap|no\s+ap\s+left|无可用副本|关卡尚未开放",
+    re.IGNORECASE,
+)
+_INFRA_BLOCKER_RE = re.compile(
+    r"游戏维护|维护中|网络断开|无法连接服务器|ADB\s*断|模拟器(?:未启动|崩溃|无响应)"
+    r"|账号未登录|队列已停止|用户要求停止|用户取消|需要用户手动处理|无可用副本|关卡尚未开放|暂无主线",
+    re.IGNORECASE,
+)
+_UNFINISHED_SELF_REPORT_RE = re.compile(
+    r"仍未通关|尚未通关|未通关|未推进|0\s*/\s*\d+|停在本关|暂(?:时)?停手"
+    r"|下次再(?:打|挑战|来)|未消耗|没花掉|撤退失败|放弃挑战",
+    re.IGNORECASE,
+)
+_DEFER_SUBGOAL_RE = re.compile(
+    r"停在本关|暂停推进|下次再(?:打|挑战|来)|放弃本关|不再尝试|等令咒恢复后再",
+    re.IGNORECASE,
+)
+
+
+def _extract_task_goal_contract(task: dict) -> dict:
+    """Parse structured goal & stop conditions from a queued task (P0-2)."""
+    params = {}
+    if isinstance(task.get("params"), dict):
+        params.update(task["params"])
+    if isinstance(task.get("payload"), dict):
+        params.update(task["payload"])
+    text = "\n".join([
+        str(task.get("title") or ""),
+        str(params.get("text") or ""),
+        str(params.get("goal") or ""),
+        str(task.get("kind") or ""),
+    ])
+    kind = str(task.get("kind") or "").lower()
+    spend_ap = bool(_GOAL_SPEND_AP_RE.search(text))
+    advance_story = bool(kind == "story" or _GOAL_ADVANCE_STORY_RE.search(text))
+    farm_runs_target: int | None = None
+    if params.get("runs") is not None:
+        try:
+            farm_runs_target = max(1, int(params["runs"]))
+        except (TypeError, ValueError):
+            farm_runs_target = None
+    if farm_runs_target is None:
+        m_runs = _GOAL_RUNS_RE.search(text)
+        if m_runs:
+            try:
+                farm_runs_target = max(1, int(m_runs.group(1)))
+            except ValueError:
+                farm_runs_target = None
+    min_ap_threshold = 25
+    m_ap = _GOAL_AP_THRESHOLD_RE.search(text)
+    if m_ap:
+        try:
+            min_ap_threshold = max(1, int(m_ap.group(1)))
+        except ValueError:
+            min_ap_threshold = 25
+    min_clears = farm_runs_target if farm_runs_target is not None else (
+        1 if (spend_ap or advance_story or kind == "farm") else 0
+    )
+    return {
+        "kind": kind,
+        "raw_goal": (str(task.get("title") or params.get("text") or "").strip())[:200],
+        "primary_goal": "advance_story" if advance_story else ("spend_ap" if spend_ap else "generic"),
+        "spend_ap_until_empty": spend_ap,
+        "advance_story": advance_story,
+        "forbid_ap_burn_detour": advance_story,
+        "min_clears_expected": min_clears,
+        "min_ap_threshold": min_ap_threshold,
+        "stop_when": (
+            (
+                f"推进主线（需有可归属主线的通关/进度证据）；AP<{min_ap_threshold} 仅是尝试预算，"
+                "不是完成条件；禁止用种火/强化/宝物库等非主线关卡凑 AP；"
+                "当前主线确实卡关→blocked / 用户停止"
+            )
+            if advance_story
+            else (
+                f"AP<{min_ap_threshold}（或确认无可用副本/苹果预算耗尽）/用户停止/明确硬 blocker"
+                if spend_ap
+                else (
+                    f"完成至少 {min_clears} 次核验通关或遇到明确硬 blocker"
+                    if min_clears > 0
+                    else "完成用户请求或明确说明 blocker"
+                )
+            )
+        ),
+    }
+
+
+def _parse_reported_ap(text: str) -> tuple[int, int | None] | None:
+    """Extract (current_ap, max_ap) from model final report if present."""
+    raw = str(text or "")
+    matches_ratio = list(_REPORTED_AP_RATIO_RE.finditer(raw))
+    if matches_ratio:
+        m = matches_ratio[-1]
+        try:
+            return int(m.group(1)), int(m.group(2))
+        except ValueError:
+            pass
+    matches_single = list(_REPORTED_AP_SINGLE_RE.finditer(raw))
+    if matches_single:
+        m = matches_single[-1]
+        try:
+            return int(m.group(1)), None
+        except ValueError:
+            pass
+    return None
+
+
+def _evaluate_goal_completion(
+    final_text: str,
+    task: dict,
+    ledger: dict,
+    *,
+    last_screen: str | None = None,
+    blocked_subgoal_seen: bool = False,
+) -> dict:
+    """Deterministic P0-2 goal-completion verifier for final report exit.
+
+    Never lets a task like "推进终章主线，直到AP用完" end with ``status="done"`` when
+    AP >= threshold (e.g. 145/142), total_clears == 0, or the model unilaterally wrote
+    "停在本关/下次再打" without a real hard blocker.
+    """
+    contract = ledger.get("goal_contract") or _extract_task_goal_contract(task)
+    total_clears = int(ledger.get("total_clears") or 0)
+    total_retreats = int(ledger.get("total_retreats") or 0)
+    story_clears = int(ledger.get("story_clears") or 0)
+    side_clears = int(ledger.get("side_clears") or 0)
+    unclassified_clears = int(ledger.get("unclassified_clears") or 0)
+    apples_used = int(ledger.get("apples_used") or 0)
+    apple_limit = task.get("apples")
+
+    ap_pair = _parse_reported_ap(final_text)
+    reported_ap = ap_pair[0] if ap_pair else None
+    threshold = int(contract.get("min_ap_threshold") or 25)
+    ap_exhausted_signal = bool(
+        _AP_EXHAUSTED_RE.search(final_text)
+        or (last_screen == "ap_refill" and (apple_limit is not None and apples_used >= int(apple_limit)))
+        or (reported_ap is not None and reported_ap < threshold)
+    )
+    has_infra_blocker = bool(_INFRA_BLOCKER_RE.search(final_text))
+    self_admits_unfinished = bool(_UNFINISHED_SELF_REPORT_RE.search(final_text))
+
+    reasons: list[str] = []
+    if contract.get("spend_ap_until_empty"):
+        if reported_ap is not None and reported_ap >= threshold:
+            reasons.append(
+                f"任务要求消耗 AP 直到用完（阈值 <{threshold}），但当前仍剩余 AP {reported_ap}"
+            )
+        elif not ap_exhausted_signal:
+            reasons.append(
+                f"任务要求消耗 AP 直到用完（阈值 <{threshold}），但终报未提供 AP 数值或明确的"
+                " AP 耗尽/回体上限证据，无法确认该目标已完成（即使已有通关也不能通过）"
+            )
+
+    min_clears = int(contract.get("min_clears_expected") or 0)
+    if contract.get("advance_story"):
+        if story_clears < max(1, min_clears):
+            reasons.append(
+                f"任务要求推进主线，但程序未记录到可归属主线的通关"
+                f"（story_clears={story_clears}，总通关 {total_clears}，"
+                f"非主线 clear {side_clears}，未归类 clear {unclassified_clears}）。"
+                "总通关数或种火通关不能替代主线进度。"
+            )
+        if side_clears or unclassified_clears:
+            reasons.append(
+                f"检测到非主线通关 {side_clears} 次、未归类通关 {unclassified_clears} 次："
+                f"AP<{threshold} 不能由种火/强化等非主线消耗达成，也不能替代主线进度。"
+                "若当前主线卡关，请停止并报告明确 blocker，不要改刷种火等本凑指标。"
+            )
+    elif min_clears > 0 and total_clears < min_clears:
+        # Only allow early completion if AP is truly exhausted (and not still >= threshold)
+        if not (ap_exhausted_signal and (reported_ap is None or reported_ap < threshold)):
+            reasons.append(
+                f"任务期望至少完成 {min_clears} 次核验通关，但当前实际通关 {total_clears} 次"
+                + (f"（撤退 {total_retreats} 次）" if total_retreats else "")
+            )
+
+    if blocked_subgoal_seen and reasons:
+        reasons.append("模型通过 set_goal 写入了「停在本关/下次再打」子目标，不能替代用户长期任务完成")
+
+    if not reasons:
+        return {
+            "satisfied": True,
+            "can_continue": False,
+            "terminal_status": "done",
+            "reasons": [],
+            "reported_ap": reported_ap,
+            "story_clears": story_clears,
+            "side_clears": side_clears,
+            "unclassified_clears": unclassified_clears,
+            "contract": contract,
+        }
+
+    return {
+        "satisfied": False,
+        "can_continue": not has_infra_blocker,
+        "terminal_status": "blocked",
+        "reasons": reasons,
+        "reported_ap": reported_ap,
+        "story_clears": story_clears,
+        "side_clears": side_clears,
+        "unclassified_clears": unclassified_clears,
+        "contract": contract,
+    }
+
+
+def _is_continue_tap_on_withdraw(x: int, y: int, screenshot_size: list[int] | tuple[int, int] | None = None) -> bool:
+    """Detect taps aimed at continue buttons (leyline stone / command spell / SQ) or their
+    right-side Confirm button on the FGO CN/JP withdraw/continue screen, while always allowing
+    bottom Retreat ('撤退') and left-side Cancel ('取消')."""
+    w, h = (int(screenshot_size[0]), int(screenshot_size[1])) if screenshot_size and len(screenshot_size) >= 2 else (1920, 1080)
+    if w <= 0 or h <= 0:
+        w, h = 1920, 1080
+    nx, ny = float(x) / w, float(y) / h
+    # Top row: leyline stone / command spell / Saint Quartz continue cards
+    if 0.08 <= nx <= 0.92 and 0.32 <= ny <= 0.54:
+        return True
+    # Confirmation dialog right-side "决定 / Confirm" button (Cancel is on left nx < 0.48)
+    if nx >= 0.54 and 0.54 <= ny <= 0.70:
+        return True
+    return False
 
 
 def _validate_final_report(final_text: str, ledger: dict) -> list[str]:
@@ -523,16 +879,32 @@ def _validate_final_report(final_text: str, ledger: dict) -> list[str]:
         issues.append(
             f"终报声称全程无续关，但程序实际观测到 {total_continues} 次全灭续关（withdraw→battle）"
         )
+
+    for ic in fact_check.check_identity_conflicts(final_text):
+        issues.append(ic)
     return issues
 
 
 def _format_verified_summary(ledger: dict, total_steps: int) -> str:
     ref = ledger.get("last_active_fight") or ledger.get("current_fight") or {}
+    completed = list(ledger.get("completed_fights") or [])
+    retreated = list(ledger.get("retreated_fights") or [])
+    clean_clears = sum(int(f.get("clears") or 0) for f in completed if int(f.get("continues") or 0) == 0 and not f.get("used_spells"))
+    continue_clears = sum(int(f.get("clears") or 0) for f in completed if int(f.get("continues") or 0) > 0 or f.get("used_spells"))
+    total_continues = int(ledger.get("total_continues") or sum(int(f.get("continues") or 0) for f in completed))
+    total_retreats = int(ledger.get("total_retreats") or len(retreated))
+    max_continues = ledger.get("max_continues")
+    cont_text = f"{total_continues}/{max_continues}" if max_continues is not None else str(total_continues)
+    goal_status = ledger.get("goal_status")
     lines = [
         "【程序核验摘要】",
-        f"- 累计通关结算：{ledger.get('total_clears', 0)} 次 | 累计步数：{total_steps} 步 | 使用苹果：{ledger.get('apples_used', 0)} 个",
+        (f"- 累计通关结算：{ledger.get('total_clears', 0)} 次"
+         f"（干净通关 {clean_clears} 次 / 依赖续关或令咒 {continue_clears} 次）"
+         f" | 撤退次数：{total_retreats} 次"
+         f" | 累计步数：{total_steps} 步 | 使用苹果：{ledger.get('apples_used', 0)} 个 | 续关次数：{cont_text}"),
     ]
-    completed = list(ledger.get("completed_fights") or [])
+    if goal_status == "blocked":
+        lines.append("- 任务目标状态：blocked（未满足用户任务停止条件，未标记为 done）")
     for idx, f in enumerate(completed, 1):
         obs_t = int(f.get("observed_total_turns") or f.get("max_turn_in_wave") or 0)
         obs_w = int(f.get("max_wave") or 0)
@@ -543,14 +915,22 @@ def _format_verified_summary(ledger: dict, total_steps: int) -> str:
         if obs_t > 0:
             parts.append(f"实测 {obs_t} 回合（max_wave={obs_w or 1}）")
         if cont > 0:
-            parts.append(f"全灭续关 {cont} 次")
+            parts.append(f"全灭续关 {cont} 次（非干净通关）")
         if f.get("used_spells"):
-            parts.append("使用令咒")
+            parts.append("使用令咒（非干净通关）")
         if f.get("party"):
             parts.append(f"登记编队 {len(f['party'])} 人")
         if parts:
             lines.append(f"- 已通关场次 #{idx}：" + " | ".join(parts))
-    if not completed:
+    for idx, f in enumerate(retreated, 1):
+        obs_t = int(f.get("observed_total_turns") or f.get("max_turn_in_wave") or 0)
+        parts = [f"撤退（未通关，未计入 clears）"]
+        if obs_t > 0:
+            parts.append(f"撤退前观测 {obs_t} 回合")
+        if f.get("party"):
+            parts.append(f"登记编队 {len(f['party'])} 人")
+        lines.append(f"- 撤退场次 #{idx}：" + " | ".join(parts))
+    if not completed and not retreated:
         obs_t = int(ref.get("observed_total_turns") or ref.get("max_turn_in_wave") or 0)
         if obs_t > 0:
             lines.append(f"- 本场观测回合：最高 {obs_t} 回合（max_wave={ref.get('max_wave') or 1}）")
@@ -559,7 +939,7 @@ def _format_verified_summary(ledger: dict, total_steps: int) -> str:
     if ref.get("party"):
         lines.append(f"- 本场核验编队（{len(ref['party'])} 人）：{', '.join(ref['party'])}")
     elif ref.get("max_field_servants"):
-        lines.append(f"- 本场观测场上人数：最多 {ref['max_field_servants']} 人（未调用 prepare_battle 登记完整名单）")
+        lines.append(f"- 本场观测场上人数：最多 {ref['max_field_servants']} 人（未调用 prepare_battle / register_party 登记完整名单）")
     if ref.get("scripts_used"):
         lines.append(f"- 使用内置脚本：{', '.join(ref['scripts_used'])}")
     if ref.get("continues"):
@@ -605,22 +985,39 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
     budget_used = 0
     total_steps = 0
     last_screen = None
+    last_screenshot_size: list[int] | None = None
     in_battle_session = False
     battle_saw_withdraw = False
     battle_saw_result = False
+    party_hint_sent_in_epoch = False
     enemy_lookup_miss = None
     pending_enemy_save = None
     clear_epoch = 0
     battle_settled_in_epoch = False
     last_auto_candidate_id: str | None = None
     report_retries = 0
+    goal_retries = 0
+    blocked_subgoal_seen = False
+    terminal_status = "done"
+    terminal_error: str | None = None
+    goal_contract = _extract_task_goal_contract(task)
+    task_max_continues, fight_max_continues = _resolve_continue_budget(task)
     battle_trace = script_trace.new_trace(
         start_step=0, clear_epoch=0, task_title=str(task.get("title") or "")
     )
     run_ledger: dict = {
         "total_clears": 0,
+        "story_clears": 0,
+        "side_clears": 0,
+        "unclassified_clears": 0,
+        "total_retreats": 0,
         "apples_used": 0,
+        "total_continues": 0,
+        "max_continues": task_max_continues,
+        "goal_contract": goal_contract,
+        "goal_status": "in_progress",
         "completed_fights": [],
+        "retreated_fights": [],
         "previous_party_names": [],
         "current_fight": _new_fight_facts(0),
         "last_active_fight": None,
@@ -679,6 +1076,47 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                 wa.append_event({"kind": "say", "text": correction})
                 messages.append({"role": "user", "content": correction})
                 continue
+
+            # Deterministic P0-2 goal-completion acceptance gate.
+            goal_eval = _evaluate_goal_completion(
+                candidate_final,
+                task,
+                run_ledger,
+                last_screen=last_screen,
+                blocked_subgoal_seen=blocked_subgoal_seen,
+            )
+            if not goal_eval["satisfied"]:
+                if goal_eval["can_continue"] and goal_retries < 2 and budget_used < max_steps:
+                    goal_retries += 1
+                    push_msg = (
+                        "【系统目标验收拒绝】任务尚未达成完成条件"
+                        f"（stop_when={goal_contract['stop_when']}），不能结束并标记为 done：\n- "
+                        + "\n- ".join(goal_eval["reasons"])
+                        + f"\n当前步数预算：{budget_used}/{max_steps}（累计 {total_steps} 步）。"
+                        "请立即继续执行下一次尝试（例如：先调用 lookup_quest_guide / lookup_web_guide "
+                        "查日服攻略，用 servant_brief 与 register_party 核对色卡配合与职阶克制，重配队伍再战，"
+                        "或在残局先调用 evaluate_endgame 并实际尝试防御/宝具手段）。"
+                        "你不能用 set_goal('停在本关/下次再打') 覆盖用户的长期任务；"
+                        "仅当达成目标或确有无法绕过的明确硬 blocker 时才允许结束（未达标会被标为 blocked）。"
+                        + (
+                            " 禁止为了满足 AP<25 改刷种火/强化/宝物库等非主线关卡；"
+                            "若当前主线关卡确实打不过，请如实报告明确 blocker（任务会 blocked），"
+                            "不要把非主线通关当作主线进度。"
+                            if goal_contract.get("forbid_ap_burn_detour") else ""
+                        )
+                    )
+                    wa.append_event({"kind": "say", "text": push_msg})
+                    messages.append({"role": "user", "content": push_msg})
+                    continue
+                terminal_status = "blocked"
+                run_ledger["goal_status"] = "blocked"
+                terminal_error = "任务目标未完成（已标为 blocked）：" + "；".join(goal_eval["reasons"])
+                wa.append_event({"kind": "say", "text": terminal_error})
+            else:
+                terminal_status = "done"
+                run_ledger["goal_status"] = "done"
+                terminal_error = None
+
             final = candidate_final
             break
 
@@ -725,6 +1163,23 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                     messages.append({"role": "tool", "tool_call_id": tc_id, "content": deny})
                     continue
 
+            # Hard deterministic leyline-stone / command-spell continue budget guard on withdraw screen.
+            if name == "tap" and last_screen == "withdraw":
+                cur_fight_cont = int(run_ledger["current_fight"].get("continues") or 0)
+                total_cont = int(run_ledger.get("total_continues") or 0)
+                budget_exhausted = (total_cont >= task_max_continues) or (cur_fight_cont >= fight_max_continues)
+                if budget_exhausted and _is_continue_tap_on_withdraw(
+                    int(args.get("x") or 0), int(args.get("y") or 0), last_screenshot_size
+                ):
+                    deny = (
+                        f"ERROR: continue budget reached (本场续关 {cur_fight_cont}/{fight_max_continues}, "
+                        f"本任务累计 {total_cont}/{task_max_continues})。用户明确要求不得过度依赖灵脉石/令咒续关！"
+                        "请点击画面下方「撤退」退出战斗，重新评估敌方职阶并组建克制编队，或在最终报告中说明卡关原因并停手。"
+                    )
+                    wa.append_event({"kind": "result", "id": tc_id, "text": deny, "error": True})
+                    messages.append({"role": "tool", "tool_call_id": tc_id, "content": deny})
+                    continue
+
             guide_audit_warnings: list[str] = []
             if name == "learn_quest_guide":
                 args, guide_audit_warnings = _audit_quest_guide_args(args, run_ledger)
@@ -740,6 +1195,14 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
             if guide_audit_warnings and not is_error:
                 warn_suffix = "\n【攻略核验提醒】" + "；".join(guide_audit_warnings)
                 text = (text or "") + warn_suffix
+            if name == "set_goal" and not is_error:
+                goal_blob = " ".join(str(v or "") for v in args.values())
+                if _DEFER_SUBGOAL_RE.search(goal_blob):
+                    blocked_subgoal_seen = True
+                    text = (text or "") + (
+                        "\n【目标保护提醒】set_goal 仅用于阶段性备注，不能用「停在本关/下次再打」覆盖用户长期任务"
+                        f"（{goal_contract['raw_goal'] or '当前任务'}）。未达成停止条件时交终报会被拒绝或标为 blocked。"
+                    )
             wa.append_event({"kind": "result", "id": tc_id, "text": text[:wa.MAX_TEXT], "error": is_error})
             out = text[:MAX_TOOL_TEXT] or "(no text)"
             if is_error:
@@ -772,21 +1235,49 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
             except (json.JSONDecodeError, TypeError):
                 result_state = None
             new_screen = result_state.get("screen") if isinstance(result_state, dict) else None
+            if isinstance(result_state, dict) and isinstance(result_state.get("screenshot_size"), list):
+                last_screenshot_size = result_state["screenshot_size"]
+
+            withdraw_retreat = _is_retreat_after_withdraw(new_screen, in_battle_session, battle_saw_withdraw)
 
             if new_screen == "battle":
                 if battle_saw_withdraw and in_battle_session:
                     run_ledger["current_fight"]["continues"] += 1
+                    run_ledger["total_continues"] += 1
                 battle_settled_in_epoch = False
                 last_auto_candidate_id = None
                 in_battle_session = True
                 battle_saw_withdraw = False
+                if not party_hint_sent_in_epoch and not run_ledger["current_fight"]["party"]:
+                    party_hint_sent_in_epoch = True
+                    party_tip = (
+                        "【编队登记提示】当前进入战斗但尚未登记 1-6 号位从者名单（导致 open_cards 无法显示真实从者名）。"
+                        "即使关卡没有 Atlas quest_id，也可立即调用 register_party(party=[...], enemy_classes=[...]) "
+                        "登记本场队伍并核验职阶克制与色卡配合。"
+                    )
+                    auto_notice = (auto_notice + "\n" + party_tip) if auto_notice else party_tip
             elif new_screen == "cards" or name in ("act", "open_cards", "play_cards"):
                 if battle_saw_withdraw and in_battle_session:
                     run_ledger["current_fight"]["continues"] += 1
+                    run_ledger["total_continues"] += 1
                 in_battle_session = True
                 battle_saw_withdraw = False
             elif new_screen == "withdraw":
                 battle_saw_withdraw = True
+                cur_fc = int(run_ledger["current_fight"].get("continues") or 0)
+                tot_c = int(run_ledger.get("total_continues") or 0)
+                if tot_c >= task_max_continues or cur_fc >= fight_max_continues:
+                    wipe_notice = (
+                        f"【续关预算红线】已达续关上限（本场 {cur_fc}/{fight_max_continues}，本任务 {tot_c}/{task_max_continues}），"
+                        "程序已锁定续关按钮区。请点击「撤退」退出战斗，记录失败教训后重新查攻略、核对色卡与克制再组建新队。"
+                    )
+                else:
+                    wipe_notice = (
+                        f"【全灭重评提醒】已触发全灭续关界面（当前已用续关 {tot_c}/{task_max_continues}）。"
+                        "请结合剩余血量与胜算决策：仅当 Boss 仅剩最后残血、使用至多 1 颗灵脉石可稳妥收尾时才考虑续关；"
+                        "若仍剩多条血或配队明显错配，请撤退并调用 learn_quest_guide(outcome='retreat') 记录教训后重配队伍。"
+                    )
+                auto_notice = (auto_notice + "\n" + wipe_notice) if auto_notice else wipe_notice
             if isinstance(result_state, dict) and result_state.get("saw_result"):
                 battle_saw_result = True
 
@@ -817,7 +1308,7 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                 except Exception:
                     pass
 
-            clear_count = _detect_settlement(
+            clear_count = 0 if withdraw_retreat else _detect_settlement(
                 name,
                 args,
                 text,
@@ -828,6 +1319,50 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                 manual_actions=script_trace.manual_action_count(battle_trace),
                 battle_settled_in_epoch=battle_settled_in_epoch,
             )
+            menu_retreat = (not withdraw_retreat) and _is_menu_retreat_from_battle(
+                new_screen,
+                result_state,
+                in_battle_session=in_battle_session,
+                battle_saw_withdraw=battle_saw_withdraw,
+                battle_saw_result=battle_saw_result,
+                clear_count=clear_count,
+            )
+
+            if withdraw_retreat or menu_retreat:
+                # P0-1 & P1: confirmed retreat (either after withdraw or via in-battle menu).
+                # NEVER increment total_clears, NEVER reset budget_used, NEVER extract candidate!
+                in_battle_session = False
+                battle_saw_withdraw = False
+                battle_saw_result = False
+                party_hint_sent_in_epoch = False
+                run_ledger["total_retreats"] = int(run_ledger.get("total_retreats") or 0) + 1
+                retreated_fight = dict(run_ledger["current_fight"])
+                retreated_fight["outcome"] = "retreat"
+                retreated_fight["retreated"] = True
+                run_ledger["retreated_fights"].append(retreated_fight)
+                run_ledger["last_active_fight"] = retreated_fight
+                for pname in retreated_fight.get("party") or []:
+                    if pname not in run_ledger["previous_party_names"]:
+                        run_ledger["previous_party_names"].append(pname)
+                run_ledger["current_fight"] = _new_fight_facts(clear_epoch)
+                server.reset_battle_context(reset_bridge=False)
+                battle_trace = script_trace.new_trace(
+                    start_step=total_steps + 1, clear_epoch=clear_epoch,
+                    task_title=str(task.get("title") or ""),
+                )
+                retreat_kind = "全灭撤退" if withdraw_retreat else "战斗菜单撤退"
+                wa.append_event({"kind": "say", "text": (
+                    f"已确认{retreat_kind}（未通关结算，累计撤退 {run_ledger['total_retreats']} 次）："
+                    f"不计入通关数、不生成候选脚本、步数预算不重置（{budget_used}/{max_steps}），"
+                    "已清除旧编队缓存。"
+                )})
+                retreat_tip = (
+                    f"【{retreat_kind}确认】本次撤退未通关，未计入通关次数且旧队名缓存已失效。"
+                    "请调用 learn_quest_guide(..., outcome='retreat', tried_endgame=true/false) "
+                    "把本局机制/陷阱沉淀为失败教训；下次进战前请先查攻略（含 lookup_web_guide）"
+                    "并重新调用 register_party(...) 登记新编队。"
+                )
+                auto_notice = (auto_notice + "\n" + retreat_tip) if auto_notice else retreat_tip
 
             if name in ("lookup_enemy_scripts", "select_quest_script"):
                 if isinstance(result_state, dict):
@@ -851,6 +1386,13 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                 run_ledger["total_clears"] += int(clear_count)
                 run_ledger["current_fight"]["clears"] += int(clear_count)
                 finished_fight = dict(run_ledger["current_fight"])
+                qname = str(finished_fight.get("quest_name") or "").strip()
+                if not qname:
+                    run_ledger["unclassified_clears"] += int(clear_count)
+                elif _looks_like_side_quest_name(qname):
+                    run_ledger["side_clears"] += int(clear_count)
+                else:
+                    run_ledger["story_clears"] += int(clear_count)
                 run_ledger["completed_fights"].append(finished_fight)
                 run_ledger["last_active_fight"] = finished_fight
                 for pname in finished_fight.get("party") or []:
@@ -889,6 +1431,7 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                         auto_notice = f"【自动提炼失败】{reason}。请按原流程手动 save_enemy_script / update_and_optimize_script。"
 
                 clear_epoch += int(clear_count or 1)
+                party_hint_sent_in_epoch = False
                 run_ledger["current_fight"] = _new_fight_facts(clear_epoch)
                 battle_trace = script_trace.new_trace(
                     start_step=total_steps + 1, clear_epoch=clear_epoch,
@@ -948,19 +1491,28 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
     summary_block = _format_verified_summary(run_ledger, total_steps)
     full_report = (final + "\n\n" + summary_block).strip()
     return {
-        "status": "done",
+        "status": terminal_status,
+        "goal_status": run_ledger.get("goal_status") or terminal_status,
         "finished": time.time(),
-        "exit": 0,
+        "exit": 0 if terminal_status == "done" else 2,
         "report": full_report[:20000],
         "turns": total_steps,
         "session": session_id,
-        "error": None,
+        "error": terminal_error,
         "usage_tokens": total_usage,
         "auto_candidates": auto_candidates,
         "auto_extraction_errors": auto_extraction_errors,
         "run_ledger": {
-            "total_clears": run_ledger["total_clears"],
+        "total_clears": run_ledger["total_clears"],
+        "story_clears": run_ledger.get("story_clears", 0),
+        "side_clears": run_ledger.get("side_clears", 0),
+        "unclassified_clears": run_ledger.get("unclassified_clears", 0),
+            "total_retreats": run_ledger["total_retreats"],
             "apples_used": run_ledger["apples_used"],
+            "total_continues": run_ledger["total_continues"],
+            "max_continues": run_ledger["max_continues"],
+            "goal_status": run_ledger.get("goal_status"),
+            "goal_contract": run_ledger.get("goal_contract"),
             "last_active_fight": run_ledger["last_active_fight"],
         },
     }
@@ -1036,6 +1588,16 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _write_runner_state(payload: dict) -> None:
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_name(f".windows_runner.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
 def is_running() -> bool:
     try:
         pid = int(PID_FILE.read_text(encoding="utf-8").strip())
@@ -1047,6 +1609,13 @@ def is_running() -> bool:
         PID_FILE.unlink(missing_ok=True)
     except OSError:
         pass
+    # Keep diagnostic windows_runner.json consistent when cleaning up a stale PID.
+    try:
+        cur = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        cur = {}
+    if cur.get("status") == "running":
+        _write_runner_state({"status": "idle", "stale_pid_cleaned": pid, "finished": time.time()})
     return False
 
 
@@ -1071,22 +1640,26 @@ def start() -> int:
 
 
 def stop() -> None:
+    pid: int | None = None
     try:
         pid = int(PID_FILE.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
-        return
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
-    else:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
+        pid = None
+    if pid is not None:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
     try:
         PID_FILE.unlink(missing_ok=True)
     except OSError:
         pass
+    # taskkill /F bypasses the worker's finally block, so stop() must persist stopped state itself.
+    _write_runner_state({"status": "stopped", "pid": pid, "stopped": time.time()})
 
 
 if __name__ == "__main__":

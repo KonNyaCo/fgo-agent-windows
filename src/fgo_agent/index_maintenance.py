@@ -104,7 +104,10 @@ def rollback_index(kind: str, item_id: str, revision: int) -> dict:
                 "target_revision": rev, "restored": restored}
     if k == "quest_guide":
         from . import strategy_index as si
-        snap = index_revisions.load_snapshot(si.INDEX_DIR, "quest_guides", item_id, rev)
+        try:
+            snap = index_revisions.load_snapshot(si.INDEX_DIR, "quest_guides", item_id, rev)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         if snap is None:
             return {"ok": False, "error": f"no quest_guide revision {rev} for {item_id}"}
         with si._lock:

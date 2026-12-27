@@ -15,7 +15,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import index_revisions
+from . import fact_check, index_revisions
 from .runtime_profile import DATA as PROFILE_DATA
 
 INDEX_DIR = PROFILE_DATA / "index"
@@ -62,6 +62,7 @@ _NON_CLEAN_OUTCOME_RE = re.compile(
 )
 
 _CLEAN_OUTCOMES = frozenset({"win", "success", "cleared", "clean_clear"})
+_FAILURE_OUTCOMES = frozenset({"retreat", "retreated", "fail", "failed", "wipe", "wiped"})
 
 
 def _is_non_clean_outcome(outcome: str, turn_notes: str = "", used_continue: bool = False, used_spells: bool = False) -> str | None:
@@ -96,6 +97,7 @@ def learn_guide(
     used_continue: bool = False,
     used_spells: bool = False,
     fact_warnings: list[str] | None = None,
+    tried_endgame: bool | None = None,
 ) -> dict:
     """Create or update a persistent quest walkthrough / boss strategy guide."""
     qname = str(quest_name or "").strip()
@@ -157,30 +159,64 @@ def learn_guide(
             except (TypeError, ValueError):
                 pass
         warnings_clean = [str(w).strip() for w in (fact_warnings or []) if str(w or "").strip()]
+        identity_blob = "\n".join(
+            [str(entry.get("turn_notes") or "")]
+            + [str(x) for x in (entry.get("gimmicks") or [])]
+            + [str(x) for x in (entry.get("counters") or [])]
+            + [str(x) for x in (entry.get("party_plan") or [])]
+        )
+        identity_conflicts = fact_check.check_identity_conflicts(identity_blob)
+        for ic in identity_conflicts:
+            if ic not in warnings_clean:
+                warnings_clean.append(ic)
         non_clean_reason = _is_non_clean_outcome(
             outcome, turn_notes, used_continue=used_continue, used_spells=used_spells
         )
         if non_clean_reason and non_clean_reason not in warnings_clean:
             warnings_clean.append(non_clean_reason)
         if outcome:
-            entry.setdefault("outcomes", []).append({"time": now, "outcome": str(outcome).strip(), "source": source})
+            rec_out = {"time": now, "outcome": str(outcome).strip(), "source": source}
+            if tried_endgame is not None:
+                rec_out["tried_endgame"] = bool(tried_endgame)
+                entry["tried_endgame"] = bool(tried_endgame)
+            entry.setdefault("outcomes", []).append(rec_out)
             entry["outcomes"] = entry["outcomes"][-10:]
 
-        # Verification policy: never allow a continue/spell clear or fact-contradicting entry
-        # to be marked verified=True, even if the LLM passed verified=True explicitly.
-        if non_clean_reason:
+        src_str = str(source or entry.get("source") or "battle_experience")
+        out_low = str(outcome or "").strip().lower()
+        is_external = src_str.lower().startswith("web:")
+        is_failure_lesson = out_low in _FAILURE_OUTCOMES
+
+        # Verification policy:
+        # 1. Identity/NP conflicts always block verified=True.
+        # 2. External web guides (source="web:<url>") are ALWAYS external_unverified until live-verified.
+        # 3. Retreat/failed attempts are stored as failure_lesson (unverified, never overwriting
+        #    an existing verified guide's verified flag if already proven).
+        # 4. Continue/spell clears or fact-warning entries can never be marked verified=True.
+        if identity_conflicts:
+            entry["verified"] = False
+            entry["verification_status"] = "unverified_identity_conflict"
+        elif is_external:
+            if not entry.get("verified"):
+                entry["verified"] = False
+                entry["verification_status"] = "external_unverified"
+        elif is_failure_lesson:
+            if not entry.get("verified"):
+                entry["verified"] = False
+                entry["verification_status"] = "failure_lesson"
+        elif non_clean_reason:
             entry["verified"] = False
             entry["verification_status"] = "unverified_continue"
         elif warnings_clean:
             entry["verified"] = False
             entry["verification_status"] = "unverified_fact_warning"
-        elif str(outcome or "").strip().lower() in _CLEAN_OUTCOMES or verified:
+        elif out_low in _CLEAN_OUTCOMES or verified:
             entry["verified"] = True
             entry["verification_status"] = "verified_clean_clear"
         else:
             entry.setdefault("verification_status", "draft")
         entry["fact_warnings"] = warnings_clean
-        entry["source"] = str(source or entry.get("source") or "battle_experience")
+        entry["source"] = src_str
         entry["updated_at"] = now
         entry["revision"] = int(entry.get("revision") or 0) + 1
         _save(doc)

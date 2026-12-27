@@ -134,7 +134,13 @@ async def queue(request: Request) -> JSONResponse:
             return denied
         body = await request.json()
         try:
-            task = tasks.add(body["kind"], body["title"], body.get("payload", {}), body.get("apples"))
+            task = tasks.add(
+                body["kind"],
+                body["title"],
+                body.get("payload", {}),
+                body.get("apples"),
+                max_continues=body.get("max_continues"),
+            )
         except (KeyError, ValueError) as e:
             return JSONResponse({"error": str(e)}, status_code=400)
         return JSONResponse(task)
@@ -206,16 +212,15 @@ async def stop_queue(request: Request) -> JSONResponse:
     if os.name == "nt":
         from .windows_runner import stop
         stop()
-        await asyncio.sleep(0.3)
-        for t in tasks.load():
-            if t["status"] == "running":
-                tasks.update(t["id"], status="stopped")
+        # Atomically mark running tasks stopped right after process termination so
+        # concurrent GET /api/queue polling never races with recover_interrupted().
+        tasks.stop_running_tasks()
+        await asyncio.sleep(0.25)
+        tasks.stop_running_tasks()
         return JSONResponse(tasks.state())
     await asyncio.create_subprocess_exec("systemctl", "--user", "stop", tasks.RUNNER_UNIT)
     await asyncio.sleep(1)
-    for t in tasks.load():
-        if t["status"] == "running":
-            tasks.update(t["id"], status="stopped")
+    tasks.stop_running_tasks()
     return JSONResponse(tasks.state())
 
 

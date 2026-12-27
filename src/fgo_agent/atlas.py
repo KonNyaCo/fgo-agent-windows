@@ -228,8 +228,125 @@ def find(pool: list[dict], query: str, limit: int = 5) -> list[dict]:
     return [by_name[n] for n in difflib.get_close_matches(q, list(by_name), n=limit, cutoff=0.5)]
 
 
+def find_servants_by_np(query: str, limit: int = 5) -> list[dict]:
+    """Reverse-lookup servants by an in-game Noble Phantasm name (EN, JP, or common CN alias)."""
+    from . import fact_check
+
+    q = query.strip()
+    if not q:
+        return []
+    pool = [s for s in servants() if s["collectionNo"] > 0]
+    alias_hits = fact_check.lookup_np_alias(q)
+    if alias_hits:
+        wanted = {h["collectionNo"] for h in alias_hits}
+        by_alias = [s for s in pool if s["collectionNo"] in wanted]
+        if by_alias:
+            return by_alias[:limit]
+
+    nq = _norm(q)
+    exact, partial = [], []
+    for s in pool:
+        np_names = []
+        for np in s.get("noblePhantasms") or []:
+            for k in ("name", "originalName", "ruby"):
+                if np.get(k):
+                    np_names.append(_norm(str(np[k])))
+        if any(nq == n for n in np_names):
+            exact.append(s)
+        elif any(nq in n for n in np_names):
+            partial.append(s)
+    if exact:
+        return exact[:limit]
+    return partial[:limit]
+
+
+_CLASS_HINT_ALIASES = {
+    "saber": ("saber",),
+    "archer": ("archer",),
+    "lancer": ("lancer",),
+    "rider": ("rider",),
+    "caster": ("caster",),
+    "assassin": ("assassin",),
+    "berserker": ("berserker",),
+    "ruler": ("ruler",),
+    "avenger": ("avenger",),
+    "mooncancer": ("mooncancer", "moon cancer"),
+    "alterego": ("alterego", "alter ego"),
+    "foreigner": ("foreigner",),
+    "pretender": ("pretender",),
+    "shielder": ("shielder",),
+    "beast": ("beast", "beasteresh"),
+    "剑": ("saber",), "剑士": ("saber",),
+    "弓": ("archer",), "弓兵": ("archer",),
+    "枪": ("lancer",), "枪兵": ("lancer",),
+    "骑": ("rider",), "骑兵": ("rider",),
+    "术": ("caster",), "魔术师": ("caster",),
+    "杀": ("assassin",), "暗匿者": ("assassin",),
+    "狂": ("berserker",), "狂战士": ("berserker",),
+    "裁": ("ruler",), "仇": ("avenger",), "复仇者": ("avenger",),
+    "兽": ("beast", "beasteresh"), "超兽": ("beast", "beasteresh"),
+}
+
+
+def _split_class_qualifier(query: str) -> tuple[str, tuple[str, ...] | None]:
+    """Extract optional parenthesized/bracketed class qualifier, e.g. 'Ereshkigal (Lancer)'."""
+    q = str(query or "").strip()
+    m = re.match(r"^(.*?)\s*[\(（\[]\s*([^\)\]）]+)\s*[\)）\]]\s*$", q)
+    if m:
+        base, qual = m.group(1).strip(), m.group(2).strip().lower()
+        for key, classes in _CLASS_HINT_ALIASES.items():
+            if qual == key or qual.replace(" ", "") == key.replace(" ", ""):
+                return base, classes
+    return q, None
+
+
+def _matches_class_hint(servant: dict, classes: tuple[str, ...]) -> bool:
+    cn = str(servant.get("className") or "").lower()
+    return any(cn == c or cn.startswith(c) for c in classes)
+
+
 def find_servants(query: str, limit: int = 5) -> list[dict]:
-    return find([s for s in servants() if s["collectionNo"] > 0], query, limit)
+    """Find servants by collection number, English/Japanese name (supporting class qualifiers
+    like 'Ereshkigal (Lancer)' without collapsing same-name multi-class servants), OR NP name."""
+    pool = [s for s in servants() if s["collectionNo"] > 0]
+    q = query.strip()
+    if q.isdigit():
+        return find(pool, q, limit)
+
+    base_q, class_hint = _split_class_qualifier(q)
+    search_pool = [s for s in pool if _matches_class_hint(s, class_hint)] if class_hint else pool
+    if not search_pool:
+        search_pool = pool
+
+    def _names(x: dict) -> list[str]:
+        return [x["name"], x["originalName"], x.get("battleName", ""), x.get("originalBattleName", ""),
+                x.get("shortName", "")]
+
+    for cand_q in ([q, base_q] if base_q and base_q != q else [q]):
+        folded = cand_q.casefold()
+        exact = [x for x in search_pool if any(folded == n.casefold() for n in _names(x) if n)]
+        if exact:
+            return exact[:limit]
+        partial = [x for x in search_pool if any(folded in n.casefold() for n in _names(x) if n)]
+        if partial:
+            return partial[:limit]
+
+    # Reverse-lookup by Noble Phantasm name (e.g. "Wicker Man" / "灼烧殆尽的炎笼" -> #38 Cú Chulainn Caster)
+    np_hits = find_servants_by_np(q, limit=limit)
+    if np_hits:
+        return np_hits
+
+    # Fuzzy fallback WITHOUT collapsing same-name multi-class servants into one dict key
+    grouped: dict[str, list[dict]] = {}
+    for x in search_pool:
+        grouped.setdefault(x["name"], []).append(x)
+    out: list[dict] = []
+    for matched_name in difflib.get_close_matches(base_q or q, list(grouped), n=limit, cutoff=0.5):
+        for s in grouped[matched_name]:
+            out.append(s)
+            if len(out) >= limit:
+                return out
+    return out
 
 
 def find_craft_essences(query: str, limit: int = 5) -> list[dict]:

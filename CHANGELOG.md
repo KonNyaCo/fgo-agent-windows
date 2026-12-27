@@ -1,5 +1,106 @@
 # fgo-agent Changelog
 
+## v0.8.0.20261228-0116 — 2026-12-28
+
+修复「为达成 AP<25 验收，改刷种火等非主线关卡」的逃兵行为（其余内容同 0105）：
+
+- 任务契约新增 `primary_goal`（advance_story / spend_ap / generic）与 `forbid_ap_burn_detour`；
+  主线任务的 `stop_when` 改为「推进主线（需有主线通关/进度证据）；AP<25 只是尝试预算，不是完成
+  条件；禁止种火/强化/宝物库等非主线凑 AP；主线卡关→blocked」。纯 AP/farm 任务保持原逻辑。
+- `_new_fight_facts` 新增 `quest_name`（从 `select_quest_script` / `register_party` /
+  `prepare_battle` 的 quest_name 参数获取）；通关结算新增 `story_clears` / `side_clears` /
+  `unclassified_clears` 分类计数并写回 run_ledger。
+- `_evaluate_goal_completion`：主线任务必须有 `story_clears`，且只要出现 `side_clears` 或
+  `unclassified_clears` 就不能因 `AP<25` 判 done（即使之前已有主线通关）；原因会回给模型。
+  总通关数/种火通关不再能替代主线进度。
+- 系统拒绝文案与 `_system_prompt` 明确：绝不得为满足 AP<25 改刷种火/强化/宝物库等非主线关卡；
+  主线关卡确实打不过时报告明确 blocker，标 `blocked` 而非 `done`。
+- 测试新增：`X-B 主线1次 + 种火1次 → AP 5/142 仍不 done`、未归类 clear 同样拒绝、quest_name
+  捕获与 side-quest 名称判定。core 33 passed。
+
+## v0.8.0.20261228-0105 — 2026-12-28
+
+接入 GameWith（ゲームウィズ）攻略站（其余内容同 2340）：
+
+- `web_guide.WHITELISTED_HOSTS` 加 `gamewith.jp` / `www.gamewith.jp` + `search.gamewithservice.jp`；
+  返回 `whitelisted_sites`、no-source 提示、server docstring、CLAUDE/runner 提示都加入 GameWith。
+  GameWith 的 FGO 第2节攻略 `https://gamewith.jp/fgo/article/show/536720` 有進行度5/6 的具体机制与
+  「全体宝具で取り巻きごと」「ターゲット集中」「奇数ターン3連発」等明确打法。
+- 新增 `_search_gamewith`：GameWith 搜索页是 Vue（HTML 表单无结果），改为读取页面
+  `<gds-walkthrough-search>` 的 `game-id/timestamp/request-token`，再带
+  `X-GAMEWITH-REQUEST-TOKEN` + `X-GAMEWITH-TIMESTAMP` header 调用公开全文搜索 API
+  `search.gamewithservice.jp/api/v2/search/fulltext/article`。已实测 top 命中 536720。
+- `_http_get_text` 支持额外 headers，并对 429/500/502/503/504 做 3 次重试（GameWith 间歇性 500；
+  实测重试可成功）。`lookup_web_guide` 候选先按标题与本次 quest/chapter/class 的相关性预排序
+  （避免冠位 Archer 等无关页挤掉；抓取 cap 5→8），新增冬木章专用 query「原初特異点 冬木」，
+  搜索 query 取前3个。
+- `extract_structured_guide` 新增 `extracted.relevant_sections`：GameWith 单页含進行度1–8，
+  原 7 个 bucket 只取全页前几个匹配而只见進行度1/2；现按「第N節...進行度N」切段，按可操作
+  关键词密度取 top2 原文段。实测 X-B/X-G lookup 都包含 GameWith 536720 且 relevant_sections
+  含「全体宝具...」「奇数ターン...」「ターゲット集中」。
+- 测试 33 项 core（新增 GameWith tokenized search + direct article 测试）；全量 93 passed +31 subtests。
+
+## v0.8.0.20261227-2340 — 2026-12-27
+
+DS review 2325 后的补丁（其余内容同 2325）：
+
+- **修 `web_guide._pick()` 正则 join**：调用传的是单个 alternation 字符串，原 `"|".join(patterns)` 会拆成逐字符，导致 AppMedia 抽取结果全是导航条（`turn_pattern`/`debuff_triggers` 都不含真实机制）。现在 str 直接作 regex（tuple 仍 join），并强化测试断言必须包含「奇数ターン」真实句、不能含「攻略Wiki」。
+- **修 P0-2 未报 AP 绕过**：`_evaluate_goal_completion` 对 `spend_ap_until_empty` 任务原先把 `reported_ap is None` + `total_clears=1`（不提 AP）判为 satisfied；现在没有 AP 数值或明确耗尽/回体上限证据一律不通过，补回归测试。
+- **修 `lookup_web_guide` 搜索路径**：AppMedia 站内搜索对长 query 返回 0 件，短 query「アーチャー戦」能命中目标；`build_search_queries` 现将短 query 放首位。另在 `score_candidate` 给标题含「掲示板/コメント/質問」的留言板降 70 分，避免评论页压过攻略正文。真实搜索复测：target 85 → top，留言板 30，旧新宿 25。
+- 已知外部限制：kamigame 站内搜索是 Google CSE 前端渲染，当前 `_search_kamigame` 的 `/fgo/search.html?q=` 404、改 `/search.html?q=` 也只有壳页；kamigame 仍只能用 `direct_url` 精准取正文。Mooncell opensearch 对长日文查询无结果。
+
+## v0.8.0.20261227-2325 — 2026-12-27
+
+基于 `0.8.0.20261227-1920`（完整保留 DS review 的 `#38 C狗` / `Memory of Londinium` / `_is_retreat_after_withdraw()` 与全部 25 项测试）及终章第 2 节 X-B 实机任务 `438bc7c6`（758 events）深度复盘，全面修复 P0-1、P0-2 及 P1/P2 策略与知识约束问题：
+
+- **P0-1 根治「战斗菜单撤退」被误判通关并生成假 candidate（如 `es-67121f833131`、`es-5a5f2345bc34`）**：
+  - `windows_runner._detect_settlement()`：彻底移除 `or manual_actions > 0` 推导逻辑，回到 `menu` / `ap_refill` 必须具备正向结算证明（`new_screen == "repeat"`、`battle_saw_result`、`saw_result=true` 或显式 `result/bond/exp/drop` 画面），`menu + saw_result=false` 永不算通关。
+  - 新增 `windows_runner._is_menu_retreat_from_battle()`，与 DS 的 `_is_retreat_after_withdraw()` 统一接入撤退收口：确认菜单撤退或全灭撤退后记录 `total_retreats += 1` 与 `retreated_fights`，清 `in_battle_session`、`battle_saw_withdraw`、`battle_saw_result` 与 `party_hint_sent_in_epoch`，调用 `server.reset_battle_context(reset_bridge=False)` 使旧 `_active_party` 立即失效，重置 `battle_trace`——**严禁递增 `total_clears`、严禁提炼假 candidate、严禁清零 `budget_used`**。
+- **P0-2 根治任务目标未完成（如 AP 145/142 且 0 通关）却擅自收工并落盘 `status="done"`**：
+  - `windows_runner.py`：新增 `_extract_task_goal_contract()`、`_parse_reported_ap()` 与 `_evaluate_goal_completion()`。模型交终报时先做事实核验，再做确定性目标完成度验收：若要求消耗 AP 至用完（默认 `<25`）或推进主线而仍剩余充足 AP、通关不足且无明确硬 blocker，前 2 次硬拒绝并回发继续指令；若仍未达成则落盘 `status="blocked"`、`goal_status="blocked"`、`exit=2` 及 `error` 说明，**绝不标 `done`**。
+  - 拦截 `set_goal` 写入「停在本关/下次再打」等延期子目标并附 `【目标保护提醒】`，禁止子目标覆盖用户长期任务。
+  - `tasks.py` / `board.html`：`tasks.retry()` 支持重试 `status="blocked"` 任务；面板增加 `已阻塞` 中文状态显示与重试按钮。
+- **P1 接入白名单日服/中文攻略站与固定攻略检索流程**：
+  - 新增 `src/fgo_agent/web_guide.py` 及 MCP 工具 `lookup_web_guide(quest_name, chapter, enemy_class, hp_per_wave, direct_url)`：仅允许 `appmedia.jp`、`kamigame.jp`、`fgo.wiki` 白名单域名；支持日文 URL 自动 percent-encode、系统/环境变量代理、HTML 与 prompt-injection 清洗、基于「章节 + 敌职阶 + HP」的相关性打分（自动降权第一部旧冬木 X-B「爆心地」噪音）、返回结构化机制字段 + 原文片段 + URL + 抓取时间，统一标记 `trust_level="external_unverified"`。
+  - `strategy_index.py` / `script_selector.py` / `CLAUDE.md` / `WINDOWS_WORKFLOW_HINT`：固定顺序 `select_quest_script` → `lookup_quest_guide` → 游戏内「攻略提示」→ `lookup_web_guide` → 配队；`source="web:..."` 强制 `verified=False`（`external_unverified`）。
+- **P1 精准从者职阶解析、战术摘要与色卡配合确定性校验**：
+  - `atlas.py` / `fact_check.py` / `server.py`：修复 `find_servants()` 括号职阶限定解析与同名覆盖 Bug，`"Ereshkigal (Lancer)"` 精准命中 `#196 [lancer]`（不再误判为 `#417 beastEresh`）；新增 `_resolve_servant_precise()`，多职阶歧义时返回 `None` 走 `unknown` 绝不乱猜。
+  - `fact_check.py` / `server.py`：新增 `build_servant_brief()` / `servant_brief(query)`（直白翻译 Mélusine S3 `transformServant` 从 Arts 单体变 Buster 全体，明确区分 OC(+1) 与 NP 充能(+%)）以及 `check_party_synergy()` 工具并接入 `register_party()`（自动拦截梅林 S3 Buster 拐 ↔ 兽艾蕾 Arts 宝具等色卡错配）。
+- **P1/P2 `open_cards` 卡主权威性/三连统计、残局评估解耦与失败教训沉淀**：
+  - `server.open_cards()`：新增 `owner_counts`、`owner_cards`、`same_servant_triple_available`（同从者 ≥3 张三连+EX 提示）、`authority_note` 及 `card_owner_conflict`（以 `battle.servants` 为唯一权威）；换队/结算/撤退均自动失效旧 `_active_party`。
+  - 新增 `evaluate_endgame(...)` MCP 工具并更新文案：将灵脉石硬预算与残局撤退彻底解耦，禁止在未试 Mash 减伤/对肃正/宝具/防御手段前直接撤退。
+  - `strategy_index.learn_guide()` 支持 `outcome="retreat"` 与 `tried_endgame` 落盘 `verification_status="failure_lesson"`（不覆盖已有 `verified=True`），`script_selector` 命中时主动提示历史失败教训与陷阱。
+- `tests/test_v080_core_fixes.py`：新增 **7 组离线回归测试**（共 **32 组**，含完整菜单撤退端到端事件链、P0-2 目标验收与 `blocked` 状态、`web_guide` 白名单/编码/防注入/旧冬木降权、`Ereshkigal (Lancer)` 精准解析与色卡错配、Mélusine 变身摘要、`open_cards` 三连/冲突校验、`evaluate_endgame` 与失败教训）。
+
+## v0.8.0.20261227-1920 — 2026-12-27
+
+DS review 1905 后的补丁（其余内容同 1905）：
+
+- **修正全灭撤退被误计为续关**：0302 已有逻辑在看到 `withdraw` 后只在下一场 `battle/cards` 才清标记；按新提示点「撤退」回到 `menu/support/repeat/ap_refill` 时没有清，导致重新编队再进新战斗会被误算 `continues += 1`，白耗 1 次续关预算并被标 unverified。新增 `_is_retreat_after_withdraw()`，在明确战外画面清掉 `battle_saw_withdraw`/`in_battle_session`/`battle_saw_result`；真正的 withdraw→unknown→battle 续关路径保持不变，仍计 1 次。
+- **修正 C狗 collectionNo 写错**：真实 Atlas 数据中 **#38** 才是 `Cú Chulainn` (Caster / Wicker Man)；**#32 是 Gilles de Rais (Caster)**。1905 的 `NP_ALIAS_TABLE`/告警/测试 fake pool 与 data notes 里的 #32 全部改为 #38（英文名按 Atlas 为 `Cú Chulainn`），否则 `lookup_servant("Wicker Man")` 会在真实缓存下反查到吉尔·德·雷。
+- **校正 #385 Aesc 的 NP 名**：Atlas 实际为 `Memory of Londinium`（原表写 `Memory of Lonnrot` 且无实际英文别名）；顺手补上 `memory of londinium` 别名。
+- `tests/test_v080_core_fixes.py`：新增 `test_withdraw_retreat_is_not_counted_as_a_continue`（25 项核心测试）。
+
+## v0.8.0.20261227-1905 — 2026-12-27
+
+基于 `0.8.0.20261227-0302` 公开源码树及实机短测（终章 X-B 260 events + 用户 4 张截图与红线反馈）定向修复 BUG-1 ~ BUG-8：
+
+- **BUG-1 根治从者身份幻觉与宝具张冠李戴（把客将 #38 C狗 `Wicker Man / 灼烧殆尽的炎笼` 认成 #37 诸葛孔明）**：
+  - 新增 `src/fgo_agent/fact_check.py`：提供离线/在线通用的常用国服/日服/英文宝具别名反查表 `lookup_np_alias()`、句级身份/宝具矛盾检测 `check_identity_conflicts()`（显式勘误否定句免误报）及职阶克制评估 `check_party_class_match()`。
+  - `atlas.py` / `server.py`：新增 `find_servants_by_np()` 并接入 `find_servants()` / `lookup_servant()`，支持直接传屏幕宝具名（如 `"灼烧殆尽的炎笼"` / `"Wicker Man"`）反查真实从者 `#38 Cú Chulainn (Caster)`；`select_support` miss 提示明确要求客将从者用宝具名反查、禁止沿用旧笔记猜名。
+  - `strategy_index.py` / `windows_runner.py` / `memory.py`：写攻略、写笔记、读旧笔记及终报校验全部接入 `fact_check.check_identity_conflicts()`——攻略含身份矛盾强制 `verified=False`（`unverified_identity_conflict`）；读旧脏笔记自动置顶冲突警告条；终报含身份矛盾直接拦截重写。
+- **BUG-2 & BUG-7 脏修订快照防回滚与彻底清理**：
+  - `index_revisions.py` / `index_maintenance.py`：新增 `mark_tainted()`，在 `load_snapshot()` / `rollback_index()` 中默认拒绝回滚至已标脏（`tainted=true`）的历史快照（如清理前含 `23回合/无礼装槽/孔明=Wicker Man` 的 `r1.json`）。
+- **BUG-3 & BUG-4 无 `quest_id` 新本编队登记、`open_cards` 从者名与职阶克制自检**：
+  - `server.py`：新增免 `quest_id` 工具 `register_party(party, quest_name="", enemy_classes=None)`，立即写入 `_active_party` 使后续 `open_cards` 标注真实 `servant_name`、`battle` 附 `servants_named`，同时输出职阶克制风险告警（如打弓兵无枪阶主手、带了被克制从者）。
+  - `open_cards()` 未登记时不再留空，明确标注 `队位N(未登记)` 并附 `party_names_hint`；`windows_runner.py` 首次进战斗若未登记队伍自动发一次登记提醒。
+- **BUG-5 修复手动停止后 `windows_runner.json` 滞留 `running` 与队列并发写竞态**：
+  - `windows_runner.py`：`stop()` 强杀进程后立即原子写入 `windows_runner.json` 为 `stopped`；`is_running()` 清理僵死 PID 时同步修正滞留的 `running` 状态为 `idle`。
+  - `tasks.py` / `api.py`：为 `queue.json` 读写加入进程内锁 + 唯一临时文件原子替换 + 短重试防并发覆盖；新增原子 `stop_running_tasks()` 消除 `stop_queue()` 与前端轮询 `recover_interrupted()` 的竞态，并写入轻量 `queue_audit.jsonl` 便于追溯队列增删。
+- **BUG-8 落实用户红线：灵脉石续关硬预算、全灭重评护栏与非干净通关判定**：
+  - `tasks.py` / `api.py` / `windows_runner.py`：新增任务级续关预算 `max_continues`（支持任务参数与 `FGO_MAX_CONTINUES`，默认总上限 `1`、单场硬上限 `1`，设 `0` 则严格零续关）；在 `withdraw` 画面新增坐标级硬拦截 `_is_continue_tap_on_withdraw()`，预算用尽时直接拒绝点击灵脉石/令咒/圣晶石及其确认按钮（始终放行「撤退」与「取消」），并强制要求撤退重配克制队或停手汇报；`run_ledger` 与【程序核验摘要】明确区分干净通关与依赖续关通关。
+- `tests/test_v080_core_fixes.py` 新增 5 组单元测试（共 **24 组**，覆盖身份矛盾检测、宝具反查、脏快照禁回滚、`register_party` 职阶检查、续关硬预算与停止状态持久化）。
+
 ## v0.8.0.20261227-0302 — 2026-12-27
 
 基于 `0.8.0.20261227-0101` 及实测任务 `15f22d08`（X-C + X-A 两场 221 步日志与用户 3 项观察）定向修复全部 P0/P1 问题：

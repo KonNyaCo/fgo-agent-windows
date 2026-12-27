@@ -9,7 +9,7 @@ import re
 import time
 from pathlib import Path
 
-from . import atlas, index_health, runtime_profile
+from . import atlas, fact_check, index_health, runtime_profile
 
 DATA = runtime_profile.DATA
 NOTES = DATA / "notes"
@@ -99,9 +99,20 @@ def read_notes(topic: str | None = None) -> str:
             return f"no notes on {topic!r} yet"
         text = path.read_text(encoding="utf-8")
         meta = _note_ttl_check(topic)
+        banners: list[str] = []
         if meta.get("needs_recheck"):
-            return (f"⚠ needs_recheck: {meta.get('invalidated_reason') or 'needs recheck'}\n"
-                    "（笔记正文没有删除；请重新验证解锁条件，再 mark_note_verified）\n---\n" + text)
+            banners.append(
+                f"⚠ needs_recheck: {meta.get('invalidated_reason') or 'needs recheck'}\n"
+                "（笔记正文没有删除；请重新验证解锁条件，再 mark_note_verified）"
+            )
+        conflicts = fact_check.check_identity_conflicts(text)
+        if conflicts:
+            banners.append(
+                "⚠ 历史笔记身份/宝具冲突告警（以 Atlas/lookup_servant 权威数据为准，严禁沿用旧误判或编造剧情换宝具）：\n- "
+                + "\n- ".join(conflicts)
+            )
+        if banners:
+            return "\n".join(banners) + "\n---\n" + text
         return text
     topics = sorted(NOTES.glob("*.md")) if NOTES.exists() else []
     if not topics:
@@ -111,7 +122,12 @@ def read_notes(topic: str | None = None) -> str:
         text = path.read_text(encoding="utf-8")
         first = next((l for l in text.splitlines() if l.strip()), "")
         meta = _note_ttl_check(path.stem)
-        flag = " [needs_recheck]" if meta.get("needs_recheck") else ""
+        flags = []
+        if meta.get("needs_recheck"):
+            flags.append("needs_recheck")
+        if fact_check.check_identity_conflicts(text):
+            flags.append("identity_warning")
+        flag = f" [{','.join(flags)}]" if flags else ""
         lines.append(f"- {path.stem}{flag} ({len(text)} chars): {first[:100]}")
     return "Topics (read one with read_notes(topic)):\n" + "\n".join(lines)
 
@@ -119,11 +135,15 @@ def read_notes(topic: str | None = None) -> str:
 def write_note(topic: str, text: str, replace: bool = False) -> str:
     path = _topic_path(topic)
     path.parent.mkdir(parents=True, exist_ok=True)
+    conflicts = fact_check.check_identity_conflicts(text)
     if replace or not path.exists():
         path.write_text(text.rstrip() + "\n", encoding="utf-8")
     else:
         with path.open("a", encoding="utf-8") as f:
             f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M')}\n{text.rstrip()}\n")
+    if conflicts:
+        return (f"saved to notes/{path.name} — ⚠ 事实冲突警告（请立刻用 lookup_servant 核实并更正笔记）："
+                + "；".join(conflicts))
     return f"saved to notes/{path.name}"
 
 

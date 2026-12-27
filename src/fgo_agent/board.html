@@ -313,7 +313,7 @@ function face(s) {
   return `<div class="face r${s.rarity}"><img class="f" src="${esc(s.face)}" loading="lazy" alt=""><img class="c" src="${esc(s.class_icon)}" alt="">${s.favorite ? '<span class="fav">★</span>' : ""}</div>`;
 }
 const KIND = {interlude: "幕间", strengthening: "强化"};
-const STATUS = {queued: "排队中", running: "运行中", done: "已完成", failed: "失败", stopped: "已停止"};
+const STATUS = {queued: "排队中", running: "运行中", done: "已完成", failed: "失败", stopped: "已停止", blocked: "已阻塞"};
 const TASK_KIND = {quests: "关卡", story: "主线", farm: "周回", custom: "自定义"};
 const stLabel = (s) => STATUS[s] || s;
 function cond(m) {
@@ -540,7 +540,7 @@ async function renderQueue() {
       <div class="info"><div class="qt" style="font-size:14px">${esc(t.title)}</div>
         <div class="meta">${TASK_KIND[t.kind] || t.kind}${t.apples != null ? ` · ≤${t.apples} 个苹果` : ""}${t.cost ? ` · $${t.cost.toFixed(2)}` : ""}${t.turns ? ` · ${t.turns} 回合` : ""}</div>
         ${t.report ? `<details><summary>报告</summary><div class="note" style="white-space:pre-wrap">${esc(t.report)}</div></details>` : ""}</div>
-      ${t.status === "stopped" || t.status === "failed" ? `<button class="sq" data-retry="${t.id}">重试</button>` : ""}
+      ${t.status === "stopped" || t.status === "failed" || t.status === "blocked" ? `<button class="sq" data-retry="${t.id}">重试</button>` : ""}
       ${t.status !== "running" ? `<button class="sq light" data-del="${t.id}">✕</button>` : ""}</div>`).join("")
     || '<div class="empty">还没有任务</div>';
 }

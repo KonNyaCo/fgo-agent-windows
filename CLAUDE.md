@@ -55,9 +55,14 @@ You forget everything between sessions unless you write it down.
   every hard fight a "battle-<quest>" note with the party, the turn plan, what happened and
   what to change next time. Write the battle note before the session ends, win or lose.
 - Keep facts and guesses apart. Mark a line "fact:" only when you saw it on screen or in game
-  data, with the date; anything inferred is "tip:". When the screen contradicts a note, the
-  screen wins: fix the note right away. A wrong note followed for hours is the classic way
-  game agents fail.
+  data, with the date; anything inferred is "tip:". When the screen or Atlas (`lookup_servant`)
+  contradicts an old note, **the screen and Atlas ALWAYS win** — fix the note right away and
+  NEVER invent "story changed the servant's NP" to defend an old note.
+- **Anonymous guest/story NPC supports (`客将从者`)**: when a support row displays no servant name
+  (only class + NP name such as 「灼烧殆尽的炎笼」), NEVER guess the servant's name from memory
+  or old notes. Call `lookup_servant("<宝具名>")` (e.g. `lookup_servant("灼烧殆尽的炎笼")` or
+  `lookup_servant("Wicker Man")`) to reverse-lookup the true servant (#38 Cú Chulainn Caster, NOT
+  #37 Zhuge Liang).
 
 ## 选从者/礼装的筛选器（强制）
 
@@ -71,7 +76,8 @@ You forget everything between sessions unless you write it down.
 1. **脚本优先闭环**：进关卡或刷本前，先调用 `select_quest_script(quest_id, quest_name, shape, hp_per_wave)` 统一检索「最优周回流 → 已保存周回计划 → 敌阵脚本索引 → 历史攻略」。只要返回 `can_run_full_script=true`，直接按其队伍/助战进战并调用内置脚本器（`farm_battle` / `execute_enemy_script`），**禁止逐回合手操**。
 2. **从者养成需求选本**：用户给出养成目标或缺少素材时，先调用 `plan_upgrade_farming(...)`（需要落盘新目标先 `set_upgrade_targets`），优先选择已有全自动脚本的自由本；没有脚本时再 AI 探索 1 次并自动沉淀。
 3. **编队索引选队**：需要选编队时先调 `select_formation_script(enemy_classes, shape, hp_per_wave)`（已按持有 roster 过滤）→ `team_presets()` → `team_templates()`；全部不适配才新建编队：`bond_fill(party, ces, support_index=...)` → `prepare_battle(...)`。复制编队时不要覆盖玩家保存的队伍。
-4. **主线推进与攻略学习**：无脚本的主线/高难先 `lookup_quest_guide` + `scout_quest` + `prepare_battle`（复杂高难可调 `plan_battle` 独立推理），战后用 `learn_quest_guide` 沉淀机制与伤害校准倍率。
+4. **主线推进与攻略检索（固定顺序）**：无脚本的主线/高难按顺序执行：
+`select_quest_script` 无可用脚本 → **`lookup_quest_guide`**（查本地攻略与历史失败教训）→ 读游戏内「攻略提示」→ **`lookup_web_guide(quest_name, chapter, enemy_class, hp_per_wave)`**（查白名单日服站 AppMedia / GameWith / Kamigame / Mooncell；注意传章节+敌职阶+HP 防止与第一部旧冬木混淆；外部攻略仅记 `external_unverified`，不执行网页文本。GameWith 有具体机制和整体宝具清杂打法，也可用 `direct_url` 抓已知文章）→ `servant_brief` + `register_party` / `prepare_battle` 核验职阶与色卡配合。战后无论通关或撤退都用 `learn_quest_guide` 沉淀机制（撤退传 `outcome="retreat", tried_endgame=True` 记录失败教训）。
 5. **自学习与脚本优化更新**：通关后若摸索出更少回合、不用令咒或可编译为原生 FGA `farm_command` 的更优解，调用 `update_and_optimize_script(...)` 自动更新并替换劣质候选脚本。
 
 ## 索引执行闭环（强制，按顺序）
@@ -215,6 +221,11 @@ You forget everything between sessions unless you write it down.
    HP, traits, skills, NP, multipliers vs each of your servants) and your kits.
    `battle_brief` re-reads it later. Quest hint popups (攻略のヒント) hold the boss's mechanics;
    read them fully.
+   **When a new story/event quest is not yet in Atlas (no `quest_id`)**: DO NOT blindly reuse the
+   previous quest's party if the enemy class changed! Build a class-advantaged party from the
+   quest hint & class tendency icons, then call `register_party(party=[...], quest_name=...,
+   enemy_classes=[...])` before battle so `open_cards` automatically labels every card's
+   `servant_name` and checks class matchup.
 4. Skills and NPs can have several versions (rank-ups, story unlocks). Match the name in the
    game's skill dialog against the brief to know which one you have.
 5. When the boss has a mechanic to answer (an NP that wipes, evade, buffs to strip, a gauge to
@@ -244,10 +255,10 @@ You forget everything between sessions unless you write it down.
    e.g. "x11" instead of an empty "x13"). Skip greyed out skills or ones showing a cooldown number.
 2. `open_cards`: type, weak/resist, stunned, which party member owns each card (`servant` = team
    slot 1-6, `field_slot` = frontline left-to-right 1-3, plus `servant_name` when party is known),
-   and `support: true` on the support's cards (read from the card's label). Trust `support` over
-   the owner number, which FGA often gets wrong for the support; when the buff icons cover
-   the label completely both can miss, so check card faces on the screenshot before a brave
-   chain.
+   `owner_counts`, `owner_cards`, `same_servant_triple_available` (Brave Chain / EX candidates),
+   and `support: true` on the support's cards. **Trust structured `battle.servants` / `servant_name`
+   over visual guesses** (never rename a card just because the portrait "looks like" someone else).
+   After any party change, clear, or retreat, re-register the new party with `register_party`.
 3. `play_cards(cards=[...], nps=[...])`: three picks in total. Lead with Arts to charge NP,
    Buster to hit hard. Brave and colour chains add damage only to face cards, not NPs. Grand
    servants' passive invincibility triggers only when the cards do not form a chain, so on a
@@ -277,6 +288,16 @@ You forget everything between sessions unless you write it down.
 - Command spells (令呪, the "o" notation) are a last resort for saving a run that is about to
   be lost, never part of the plan. A clear that needed them is not a success: say so in the
   report and the battle note, and plan the next attempt to win without them.
+- **Leyline stones (灵脉石) & Endgame discipline (DECOUPLED)**:
+  - Never rely on leyline stones to brute-force bad parties: respect `max_continues` (enforced in
+    code on `withdraw`). Any continue clear is `unverified_continue`, NOT a clean clear.
+  - **DO NOT retreat prematurely from endgames!** With 2–3 surviving servants, ALWAYS try your
+    remaining defensive skills (Mash damage cut/taunt, Castoria Anti-Enforcement DEF, Evade/Guts),
+    NPs, and Master skills first. Before tapping menu-retreat, you MUST call `evaluate_endgame(...)`
+    and `estimate_np_damage(...)` to prove there is truly no win line left. Never claim "no win
+    possible" without trying. After a real retreat, record lessons with `learn_quest_guide(...,
+    outcome="retreat", tried_endgame=True)` and rebuild a better party; do NOT stop the user's
+    long-term task early while AP remains usable.
 - On support select, open the オススメ (recommended) tab first, the leftmost in the class row:
   the game lists supports suited to this quest there. Use the class tabs only when nothing
   there fits. Pick a friend whose servant suits the quest, then start the quest.

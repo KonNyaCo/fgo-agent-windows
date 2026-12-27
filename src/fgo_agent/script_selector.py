@@ -238,18 +238,33 @@ def select_quest_script(
                     ),
                 }
 
-    # 4. Stored story / boss walkthrough guide -> AI reasoning guided by learned strategy
+    # 4. Stored story / boss walkthrough guide (including failure lessons & external_unverified)
     guides = strategy_index.lookup_guide(quest_id=quest_id, query=quest_name, limit=3)
     if guides:
+        top_g = guides[0]
+        vstat = str(top_g.get("verification_status") or "")
+        if vstat == "failure_lesson":
+            inst = (
+                "尚无可复用的全自动周回脚本，但命中了本关【历史失败教训/陷阱记录】（unverified）："
+                "请先阅读其中的撤退原因与机制陷阱，必要时用 lookup_web_guide 查日服攻略并重建克制编队，避免重蹈覆辙。"
+            )
+        elif vstat == "external_unverified":
+            inst = (
+                "尚无可复用的全自动周回脚本，命中了【外部攻略草稿 (external_unverified)】：请结合游戏内攻略提示与实战核实每条机制，"
+                "通关后再更新本地攻略库。"
+            )
+        else:
+            inst = "尚无可复用的全自动周回脚本，但命中了历史攻略记录：请结合该攻略的机制与对策推进，通关后自动提炼/优化脚本。"
         return {
             "mode": "ai_reasoning_with_guide",
             "can_run_full_script": False,
             "source": "quest_guide",
+            "guide_status": vstat or ("verified" if top_g.get("verified") else "unverified"),
             "executor": "ai_manual",
-            "guide": guides[0],
+            "guide": top_g,
             "other_guides": len(guides) - 1,
             "candidates_considered": candidates_considered,
-            "instruction": "尚无可复用的全自动周回脚本，但命中了历史攻略记录：请结合该攻略的机制与对策推进，通关后自动提炼/优化脚本。",
+            "instruction": inst,
         }
 
     return {
@@ -258,7 +273,11 @@ def select_quest_script(
         "source": None,
         "executor": "ai_manual",
         "candidates_considered": candidates_considered,
-        "instruction": "索引库暂无可用脚本或攻略：请先 scout_quest / prepare_battle 侦察并推理配队，通关后记录攻略与优化脚本。",
+        "instruction": (
+            "索引库暂无可用脚本或攻略：请按固定顺序执行 "
+            "lookup_quest_guide -> 阅读游戏内攻略提示 -> lookup_web_guide(quest_name, chapter, enemy_class, hp_per_wave) 查日服攻略 "
+            "-> scout_quest/prepare_battle 或 register_party(party, enemy_classes) 核验职阶与色卡配合后再进战。"
+        ),
     }
 
 
