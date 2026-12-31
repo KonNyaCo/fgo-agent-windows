@@ -62,7 +62,19 @@ _NON_CLEAN_OUTCOME_RE = re.compile(
 )
 
 _CLEAN_OUTCOMES = frozenset({"win", "success", "cleared", "clean_clear"})
-_FAILURE_OUTCOMES = frozenset({"retreat", "retreated", "fail", "failed", "wipe", "wiped"})
+_FAILURE_OUTCOMES = frozenset({"retreat", "retreated", "withdraw", "fail", "failed", "failure",
+                               "wipe", "wiped", "defeat", "lost", "撤退", "失败", "全灭", "败北"})
+
+
+def _guide_view(entry: dict) -> dict:
+    """Expose only the fact of a failed attempt, including for pre-migration files."""
+    if entry.get("verification_status") != "failure_lesson":
+        return dict(entry)
+    view = {k: entry[k] for k in ("id", "quest_name", "quest_id", "war", "updated_at",
+                                  "revision", "tried_endgame") if k in entry}
+    view.update(verified=False, verification_status="failure_lesson",
+                warning="未验证的失败教训，推测可能有误。请重新核实游戏内提示和外部攻略。")
+    return view
 
 
 def _is_non_clean_outcome(outcome: str, turn_notes: str = "", used_continue: bool = False, used_spells: bool = False) -> str | None:
@@ -105,9 +117,18 @@ def learn_guide(
         raise ValueError("quest_id or quest_name is required")
     gid = _guide_id(quest_id, qname)
     now = _now()
+    out_low = str(outcome or "").strip().lower()
+    failed = re.split(r"[_ :/-]", out_low, maxsplit=1)[0] in _FAILURE_OUTCOMES
     with _lock:
         doc = _load()
-        entry = next((g for g in doc["guides"] if g.get("id") == gid), None)
+        position = next((i for i, g in enumerate(doc["guides"]) if g.get("id") == gid), None)
+        previous = doc["guides"][position] if position is not None else None
+        # Never merge an unsuccessful attempt into a walkthrough in either direction.
+        # Keep its raw observations in a separate, revisioned record for manual review.
+        entry = previous
+        if previous and (failed or previous.get("verification_status") == "failure_lesson"):
+            index_revisions.snapshot(INDEX_DIR, "quest_guides", entry, "before_isolation")
+            entry = None
         if entry is None:
             entry = {
                 "id": gid,
@@ -128,7 +149,10 @@ def learn_guide(
                 "updated_at": now,
                 "revision": 0,
             }
-            doc["guides"].append(entry)
+            if previous:
+                for key in ("created_at", "revision", "outcomes", "quest_name", "war"):
+                    if key in previous:
+                        entry[key] = previous[key]
         if qname:
             entry["quest_name"] = qname
         if war:
@@ -183,9 +207,7 @@ def learn_guide(
             entry["outcomes"] = entry["outcomes"][-10:]
 
         src_str = str(source or entry.get("source") or "battle_experience")
-        out_low = str(outcome or "").strip().lower()
         is_external = src_str.lower().startswith("web:")
-        is_failure_lesson = out_low in _FAILURE_OUTCOMES
 
         # Verification policy:
         # 1. Identity/NP conflicts always block verified=True.
@@ -193,17 +215,16 @@ def learn_guide(
         # 3. Retreat/failed attempts are stored as failure_lesson (unverified, never overwriting
         #    an existing verified guide's verified flag if already proven).
         # 4. Continue/spell clears or fact-warning entries can never be marked verified=True.
-        if identity_conflicts:
+        if failed:
+            entry["verified"] = False
+            entry["verification_status"] = "failure_lesson"
+        elif identity_conflicts:
             entry["verified"] = False
             entry["verification_status"] = "unverified_identity_conflict"
         elif is_external:
             if not entry.get("verified"):
                 entry["verified"] = False
                 entry["verification_status"] = "external_unverified"
-        elif is_failure_lesson:
-            if not entry.get("verified"):
-                entry["verified"] = False
-                entry["verification_status"] = "failure_lesson"
         elif non_clean_reason:
             entry["verified"] = False
             entry["verification_status"] = "unverified_continue"
@@ -219,9 +240,22 @@ def learn_guide(
         entry["source"] = src_str
         entry["updated_at"] = now
         entry["revision"] = int(entry.get("revision") or 0) + 1
+        response = _guide_view(entry)
+        if failed:
+            index_revisions.snapshot(INDEX_DIR, "failure_lessons", entry, "unverified_attempt")
+            # Keep only metadata in the searchable index. A prior walkthrough
+            # retains its own source, warnings, content and verification status.
+            if previous and previous.get("verification_status") != "failure_lesson":
+                entry = {**previous, "outcomes": entry["outcomes"], "revision": entry["revision"]}
+            else:
+                entry = {**response, "created_at": entry["created_at"], "outcomes": entry["outcomes"]}
+        if position is None:
+            doc["guides"].append(entry)
+        else:
+            doc["guides"][position] = entry
         _save(doc)
         index_revisions.snapshot(INDEX_DIR, "quest_guides", entry, "learn_guide")
-        return dict(entry)
+        return response
 
 
 def lookup_guide(
@@ -231,12 +265,16 @@ def lookup_guide(
 ) -> list[dict]:
     """Find stored guides by exact quest_id or fuzzy name/war/gimmick query."""
     with _lock:
-        guides = list(_load()["guides"])
+        guides = [_guide_view(g) for g in _load()["guides"]]
     if quest_id is not None and str(quest_id).strip():
         qid = str(quest_id).strip()
         exact = [dict(g) for g in guides if str(g.get("quest_id") or "") == qid]
         if exact:
             return exact[:limit]
+        # A fuzzy title must never override an explicitly different quest ID.
+        guides = [g for g in guides if not g.get("quest_id")]
+        if not query:
+            return []
     if query:
         q = _norm(query)
         hits = []

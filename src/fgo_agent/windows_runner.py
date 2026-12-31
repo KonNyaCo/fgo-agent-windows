@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
-from . import fact_check, tasks
+from . import attempts, fact_check, tasks
 from .llm_settings import load_settings
 from .runtime_profile import DATA as PROFILE_DATA
 
@@ -53,21 +53,28 @@ _GAME_ACTION_TOOLS = frozenset({
     "tap", "swipe", "back", "wait", "launch_fgo", "restart_fgo",
     "advance", "act", "open_cards", "play_cards", "close_cards",
     "farm_battle", "execute_enemy_script", "execute_turn_script",
-    "select_servant", "select_ce", "select_support", "refill_ap",
+    "select_servant", "select_ce", "select_support", "refresh_support",
+    "confirm_support_refresh", "refill_ap",
 })
+
+_ACT_SCREEN_ERROR = "not on the battle command screen"
 
 WINDOWS_WORKFLOW_HINT = """
 Windows 执行闭环（精简版，与 CLAUDE.md 一致，不冲突）：
+0. 主线规划先查 index_chapters()。看到主线列表、地图或下一关标记时，用 record_chapter_index 更新当前章节，只填画面确认的 progress、next_quest、quests、cleared_quests，未知主线/自由关总数留空。历史进度须与画面复核。
 1. 脚本优先与固定攻略检索顺序（强制）：进关卡或配队前，先调 `select_quest_script(quest_id, quest_name, shape, hp_per_wave)`；
    - 若返回 `can_run_full_script=true`，直接按其编队/助战进战斗并调对应内置脚本器（`farm_battle` / `execute_enemy_script`），禁止逐回合手操。
    - 若返回无可用脚本（`can_run_full_script=false`），必须按固定顺序查攻略后再配队：
 `lookup_quest_guide(...)` → 读取游戏内「攻略提示」→ **`lookup_web_guide(quest_name=..., chapter=..., enemy_class=..., hp_per_wave=...)`**（优先日服 AppMedia / GameWith / Kamigame 与 Mooncell，国服进度慢日服一年；查终章/新本必传章节、敌方职阶与 HP 避免搜到第一部旧冬木。GameWith 有具体机制/整体宝具清杂打法，也可用 direct_url 直接抓已知文章）→ 再配队。取不到外部攻略须如实说明，禁止假装看过。
 2. 从者养成刷本：用户给出养成目标或缺少素材时，先调 `plan_upgrade_farming(...)`（需要保存目标先调 `set_upgrade_targets`），按其推荐的刷本顺序与已有脚本执行。
 3. 从者战术摘要、色卡配合与编队登记：需要组队时先调 `select_formation_script(...)` → `team_presets()` / `team_templates()`；配队前调用 `servant_brief(name)` 核对宝具卡色（A/B/Q）、范围、技能引起的宝具形态变化（如 Mélusine S3 变身使宝具从 Arts 单体变为 Buster 全体）以及 OC(+1) 与 NP 充能(+%)的区别。遇到无 Atlas `quest_id` 的终章/活动新本时，**严禁盲目沿用上一关旧编队**，必须调用 `register_party(party=[...], quest_name=..., enemy_classes=[...])` 登记 1–6 号位名单——它会自动完成精准职阶解析、职阶克制评估与 `check_party_synergy` 色卡配合校验（杜绝如梅林 Buster S3 配兽艾蕾 Arts 宝具等错配）。
+   - 手动战斗进入编队确认页后用 register_party 登记实际顺序（含重复助战、ces、mystic_code），不能抄推荐队伍。选队传 select_formation_script(query=关卡名)，先看 team_synergies。命中时用 lookup_team_synergy 核实当前首发、从者和御主本回合用技总数、敌充能和贯通、open_cards 结果、星及增益剩余回合。plan_battle 传关卡名。截图中的一击不代表通关，不能据此编造指令或校准宝具伤害。
 4. 卡主权威性、同从者三连与客将防认错：
    - `open_cards()` 返回的 `battle.servants` → `servants_named` / `servant_name` 以及 `owner_counts` / `same_servant_triple_available`（同从者 ≥3 张可三连+EX）是**唯一权威**，严禁仅凭“卡面看起来像谁”覆盖结构化结果；换队、通关或撤退后旧队名缓存立即失效，新战斗必须重新 `register_party(...)`。
    - 看到「客将从者 / NPC」不显示本名时，直接把屏幕宝具名（如「灼烧殆尽的炎笼」）传给 `lookup_servant("<宝具名>")` 反查真实从者，绝不凭旧笔记猜名。
 5. 自动学习模板、职阶纠错与配礼装核实：`select_servant` / `select_ce` 返回 `learning_armed` 时，直接手动点击目标卡面即可自动录模板；落盘后立刻核对编队槽位是否真是目标从者，点错必须立刻 `delete_template(template_id=...)` 删除并重选。看到空白礼装槽且 COST 允许时，严禁凭旧笔记猜“无礼装槽”，必须至少点击一次核实。
+  5a. On the support screen call `select_support` before using any filter or sort control. If the target is absent from the current list, call `refresh_support`. On first use, read the button from the screenshot and call `record_support_refresh_button` once. Never treat filter or sort as refresh.
+  If the game opens a refresh confirmation dialog, record the affirmative button with `record_support_refresh_confirm_button` and call `confirm_support_refresh` before scanning again.
 6. 安全回体、续关硬预算与残局评估解耦：
    - 遇到 `ap_refill` 一律调用 `refill_ap(...)`（严禁圣晶石）。
    - **灵脉石硬预算与残局撤退彻底解耦**：保留任务 `max_continues` 硬预算（不自动使用灵脉石），但**绝不因不依赖灵脉石就在残局不试先撤**！≤2–3 人残兵或打算菜单撤退前，**必须先调用 `evaluate_endgame(...)`**（并按需用 `estimate_np_damage`）逐项核查我方剩余 HP/NP、Mash 减伤/对肃正防御/无敌/毅力、御主技能、同从者三连与敌方下回合动作并实际尝试；仅当证明确无胜线或已达预算/时间上限时才可撤退。
@@ -115,6 +122,7 @@ def _endpoint(settings: dict) -> str:
 
 
 def _chat(settings: dict, messages: list, tools: list | None) -> dict:
+    attempts.require_model()
     body: dict = {
         "model": settings.get("model", ""),
         "messages": messages,
@@ -136,8 +144,16 @@ def _chat(settings: dict, messages: list, tools: list | None) -> dict:
     last_error: Exception | None = None
     for attempt in range(3):
         try:
-            with urlrequest.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
+            with attempts.request(settings, "agent" if tools else "planner", attempt, len(data)) as meter:
+                with urlrequest.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read()
+                try:
+                    result = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError("LLM API 返回的不是 JSON") from exc
+                if not isinstance(result, dict):
+                    raise RuntimeError("LLM API 返回格式错误")
+                meter.update(usage=result.get("usage"), ok=not result.get("error"))
             break
         except urlerror.HTTPError as exc:
             detail = ""
@@ -158,11 +174,7 @@ def _chat(settings: dict, messages: list, tools: list | None) -> dict:
             raise last_error from exc
     else:
         raise last_error or RuntimeError("LLM API 请求失败")
-    try:
-        result = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"LLM API 返回的不是 JSON：{raw[:300]!r}") from exc
-    if isinstance(result, dict) and result.get("error"):
+    if result.get("error"):
         err = result["error"]
         raise RuntimeError(f"LLM API 返回错误：{err.get('message') if isinstance(err, dict) else err}")
     return result
@@ -209,14 +221,6 @@ def _settlement_from_tool(name: str, args: dict, text: str) -> int:
         if name == "execute_turn_script":
             ex = json.loads(text).get("turn_script_execution") or {}
             return 1 if ex.get("success") else 0
-        if name in ("record_farm_result", "record_template_result"):
-            return 1 if str(args.get("outcome") or "").lower() == "success" else 0
-        if name == "record_flow_index":
-            if str(args.get("outcome") or "success").lower() != "success":
-                return 0
-            return 1 if json.loads(text).get("quest_id") else 0
-        if name == "advance":
-            return 1 if json.loads(text).get("screen") == "repeat" else 0
     except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
         return 0
     return 0
@@ -267,15 +271,7 @@ def _detect_settlement(
     ):
         clear_count = 1
 
-    # Prevent duplicate settlement reset when record_flow_index/record_farm_result
-    # is called immediately after advance->repeat/menu already settled the same fight.
-    if (
-        clear_count
-        and battle_settled_in_epoch
-        and name in ("record_flow_index", "record_farm_result", "record_template_result")
-    ):
-        return 0
-    return clear_count
+    return 0 if battle_settled_in_epoch else clear_count
 
 
 def _drop_old_screenshots(messages: list) -> int:
@@ -297,7 +293,7 @@ def _new_fight_facts(epoch: int) -> dict:
         "epoch": epoch,
         "quest_id": None,
         "quest_name": "",
-        "party": [],
+        "party": [], "party_source": "unknown",
         "max_field_servants": 0,
         "max_wave": 0,
         "max_turn_in_wave": 0,
@@ -321,45 +317,22 @@ def _clean_party_names(party: list | None) -> list[str]:
         for prefix in ("support:", "assist:", "助战:", "助战：", "好友:"):
             if clean.lower().startswith(prefix):
                 clean = clean[len(prefix):].strip()
-        if clean and clean not in out:
+        if clean:
             out.append(clean)
     return out
 
 
 def _update_fight_facts(fight: dict, name: str, args: dict, result_state, text: str) -> None:
-    if name in ("prepare_battle", "register_party", "record_flow_index", "save_enemy_script", "update_and_optimize_script"):
+    if name in ("prepare_battle", "register_party", "select_quest_script"):
         if args.get("quest_id") is not None:
-            fight["quest_id"] = args.get("quest_id")
+            fight["quest_id"] = args["quest_id"]
         if args.get("quest_name"):
-            fight["quest_name"] = str(args.get("quest_name"))[:200]
-        if args.get("party"):
-            fight["party"] = _clean_party_names(args.get("party"))
-        if args.get("used_spells"):
-            fight["used_spells"] = True
-    elif name == "bond_fill":
-        m = re.search(r"(?m)^party\s*=\s*(\[[^\n]+\])", str(text or ""))
-        if m:
-            try:
-                fight["party"] = _clean_party_names(json.loads(m.group(1)))
-            except Exception:
-                pass
-    elif name == "select_quest_script" and isinstance(result_state, dict):
-        if result_state.get("quest_id") is not None:
-            fight["quest_id"] = result_state.get("quest_id")
-        if args.get("quest_name"):
-            fight["quest_name"] = str(args.get("quest_name"))[:200]
-        if result_state.get("party") and not fight["party"]:
-            fight["party"] = _clean_party_names(result_state.get("party"))
-    elif name in ("select_servant", "tap") and isinstance(result_state, dict):
-        picked = None
-        if isinstance(result_state.get("indexed_click"), dict) and result_state["indexed_click"].get("kind") == "servant":
-            picked = result_state["indexed_click"].get("name")
-        elif isinstance(result_state.get("learned_template"), dict) and result_state["learned_template"].get("kind") == "servant":
-            picked = result_state["learned_template"].get("name")
-        if picked:
-            for clean in _clean_party_names([picked]):
-                if clean not in fight["party"] and len(fight["party"]) < 6:
-                    fight["party"].append(clean)
+            fight["quest_name"] = str(args["quest_name"])[:200]
+        if name == "register_party" and isinstance(result_state, dict) and result_state.get("ok"):
+            if args.get("ces") is not None:
+                fight["checked_ce"] = True
+            fight["party"] = _clean_party_names(result_state.get("party") or args.get("party"))[:6]
+            fight["party_source"] = "register_party" if fight["party"] else "unknown"
     elif name in ("select_ce", "list_ces", "list_ce_index", "record_ce_template"):
         fight["checked_ce"] = True
     elif name == "act":
@@ -573,8 +546,26 @@ def _is_menu_retreat_from_battle(
 
 _GOAL_SPEND_AP_RE = re.compile(
     r"直到\s*AP\s*(?:用完|耗尽|清零|清完|见底|打完|不够)"
-    r"|清\s*AP|花完\s*AP|刷完\s*AP|用完\s*AP|消耗(?:全部|所有)?\s*AP"
+    r"|AP\s*(?:全部|都)?\s*(?:用完|耗尽|清零|清完|见底|打光|花光)"
+    r"|(?:清空|清零|清|花完|刷完|用完|耗完|消耗完)\s*AP"
+    r"|消耗\s*(?:全部|所有)\s*AP"
+    r"|消耗\s*AP\s*(?:直到|到)?\s*(?:用完|耗尽|清零|清完|见底|不够)"
     r"|spend\s+all\s+ap|until\s+ap\s+(?:is\s+)?(?:empty|out|depleted|exhausted)",
+    re.IGNORECASE,
+)
+_GOAL_ONE_SHOT_RE = re.compile(
+    r"仅此一次|仅一次|只此一次|只一次|仅限一次|只限一次|仅限1次|只限1次"
+    r"|只打一场|只打1场|仅打一场|只打这一场|仅打这一场|单场"
+    r"|一次入场|入场\s*(?:仅|只)?\s*1?\s*次|仅入场一次|只入场一次|仅入场1次|只入场1次"
+    r"|只挑战一次|仅挑战一次|只尝试一次|仅尝试一次"
+    r"|(?:只能|仅能|最多)(?:实际)?(?:入场|尝试|挑战|打|刷)[^。\n]{0,8}?(?:1|一)\s*次"
+    r"|不得再战|不可再战|不再再战|禁止再战|不得再次挑战|不得再次战斗"
+    r"|不得连续出击|禁止连续出击|不可连续出击|绝不(?:点|再)?连续出击|不点连续出击|不再连续出击|不连续出击"
+    r"|成功后(?:立即|立刻|马上)停止|通关后(?:立即|立刻|马上)停止|完成后(?:立即|立刻|马上)停止"
+    r"|打完(?:后)?(?:立即|立刻|马上)?停止|只打一次|仅打一次|只刷一场|仅刷一场|只刷一次|仅刷一次"
+    r"|(?:只|仅)(?:打|刷|挑战|尝试|入场|进场)(?:这)?(?:一|1)\s*(?:场|次)"
+    r"|one[- ]shot|single[- ]run|only\s+one\s+(?:run|attempt|try|battle)"
+    r"|stop\s+(?:immediately\s+)?after\s+(?:one|this)\s+(?:run|clear|battle|attempt)",
     re.IGNORECASE,
 )
 _GOAL_ADVANCE_STORY_RE = re.compile(
@@ -612,8 +603,49 @@ _DEFER_SUBGOAL_RE = re.compile(
 )
 
 
+_GOAL_CONTRACT_OVERRIDE_KEYS = (
+    "stop_when", "min_clears", "min_clears_expected", "max_attempts",
+    "primary_goal", "spend_ap_until_empty", "advance_story",
+    "forbid_ap_burn_detour", "min_ap_threshold", "one_shot", "single_run",
+)
+
+
+def _goal_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "yes", "y", "on", "是"}:
+            return True
+        if text in {"0", "false", "no", "n", "off", "否"}:
+            return False
+    return None
+
+
+def _goal_contract_overrides(task: dict) -> dict:
+    """Explicit contract fields from payload/params (top-level or nested)."""
+    out: dict = {}
+    for holder in (task.get("params"), task.get("payload")):
+        if not isinstance(holder, dict):
+            continue
+        for nested_key in ("goal_contract", "contract", "contract_overrides",
+                           "goal_overrides", "overrides"):
+            nested = holder.get(nested_key)
+            if isinstance(nested, dict):
+                out.update({k: v for k, v in nested.items() if k in _GOAL_CONTRACT_OVERRIDE_KEYS})
+        out.update({k: holder[k] for k in _GOAL_CONTRACT_OVERRIDE_KEYS if k in holder})
+    return out
+
+
 def _extract_task_goal_contract(task: dict) -> dict:
-    """Parse structured goal & stop conditions from a queued task (P0-2)."""
+    """Parse structured goal & stop conditions from a queued task (P0-2).
+
+    Explicit one-shot wording (仅此一次/只打一场/单场/...) wins over generic
+    AP-burn wording: a price tag such as 消耗AP20 is not a goal to empty AP.
+    Explicit contract fields in payload/params override the derived values.
+    """
     params = {}
     if isinstance(task.get("params"), dict):
         params.update(task["params"])
@@ -626,8 +658,15 @@ def _extract_task_goal_contract(task: dict) -> dict:
         str(task.get("kind") or ""),
     ])
     kind = str(task.get("kind") or "").lower()
-    spend_ap = bool(_GOAL_SPEND_AP_RE.search(text))
+    overrides = _goal_contract_overrides(task)
+    explicit_one_shot = _goal_bool(overrides.get("one_shot", overrides.get("single_run")))
+    one_shot = explicit_one_shot if explicit_one_shot is not None else bool(_GOAL_ONE_SHOT_RE.search(text))
+    spend_ap = bool(_GOAL_SPEND_AP_RE.search(text)) and not one_shot
     advance_story = bool(kind == "story" or _GOAL_ADVANCE_STORY_RE.search(text))
+    if one_shot:
+        # Explicit one-shot wording takes priority: the contract is one verified
+        # clear, not an AP-burn / story-progression loop.
+        advance_story = False
     farm_runs_target: int | None = None
     if params.get("runs") is not None:
         try:
@@ -648,10 +687,27 @@ def _extract_task_goal_contract(task: dict) -> dict:
             min_ap_threshold = max(1, int(m_ap.group(1)))
         except ValueError:
             min_ap_threshold = 25
-    min_clears = farm_runs_target if farm_runs_target is not None else (
-        1 if (spend_ap or advance_story or kind == "farm") else 0
-    )
-    return {
+    if one_shot:
+        min_clears = 1
+    else:
+        min_clears = farm_runs_target if farm_runs_target is not None else (
+            1 if (spend_ap or advance_story or kind == "farm") else 0
+        )
+    if advance_story:
+        stop_when = (
+            f"推进主线（需有可归属主线的通关/进度证据）；AP<{min_ap_threshold} 仅是尝试预算，"
+            "不是完成条件；禁止用种火/强化/宝物库等非主线关卡凑 AP；"
+            "当前主线确实卡关→blocked / 用户停止"
+        )
+    elif one_shot:
+        stop_when = "完成1次核验通关或明确 hard blocker"
+    elif spend_ap:
+        stop_when = f"AP<{min_ap_threshold}（或确认无可用副本/苹果预算耗尽）/用户停止/明确硬 blocker"
+    elif min_clears > 0:
+        stop_when = f"完成至少 {min_clears} 次核验通关或遇到明确硬 blocker"
+    else:
+        stop_when = "完成用户请求或明确说明 blocker"
+    contract = {
         "kind": kind,
         "raw_goal": (str(task.get("title") or params.get("text") or "").strip())[:200],
         "primary_goal": "advance_story" if advance_story else ("spend_ap" if spend_ap else "generic"),
@@ -660,24 +716,48 @@ def _extract_task_goal_contract(task: dict) -> dict:
         "forbid_ap_burn_detour": advance_story,
         "min_clears_expected": min_clears,
         "min_ap_threshold": min_ap_threshold,
-        "stop_when": (
-            (
-                f"推进主线（需有可归属主线的通关/进度证据）；AP<{min_ap_threshold} 仅是尝试预算，"
-                "不是完成条件；禁止用种火/强化/宝物库等非主线关卡凑 AP；"
-                "当前主线确实卡关→blocked / 用户停止"
-            )
-            if advance_story
-            else (
-                f"AP<{min_ap_threshold}（或确认无可用副本/苹果预算耗尽）/用户停止/明确硬 blocker"
-                if spend_ap
-                else (
-                    f"完成至少 {min_clears} 次核验通关或遇到明确硬 blocker"
-                    if min_clears > 0
-                    else "完成用户请求或明确说明 blocker"
-                )
-            )
-        ),
+        "stop_when": stop_when,
+        "one_shot": one_shot,
+        "max_attempts": None,
     }
+    # Explicit payload/params overrides always win over derived values.
+    for key in ("spend_ap_until_empty", "advance_story", "forbid_ap_burn_detour"):
+        if key in overrides:
+            value = _goal_bool(overrides[key])
+            if value is not None:
+                contract[key] = value
+    for key in ("min_ap_threshold", "max_attempts"):
+        if key in overrides:
+            try:
+                contract[key] = max(1, int(overrides[key]))
+            except (TypeError, ValueError):
+                pass
+    for key in ("min_clears", "min_clears_expected"):
+        if key in overrides:
+            try:
+                contract["min_clears_expected"] = max(0, int(overrides[key]))
+                break
+            except (TypeError, ValueError):
+                pass
+    if isinstance(overrides.get("stop_when"), str) and overrides["stop_when"].strip():
+        contract["stop_when"] = overrides["stop_when"].strip()
+        if "spend_ap_until_empty" not in overrides:
+            # An explicit stop condition that does not ask to empty AP replaces
+            # the derived AP-burn acceptance criterion.
+            contract["spend_ap_until_empty"] = bool(
+                _GOAL_SPEND_AP_RE.search(contract["stop_when"])
+                or _GOAL_AP_THRESHOLD_RE.search(contract["stop_when"])
+            )
+    if isinstance(overrides.get("primary_goal"), str) and overrides["primary_goal"].strip():
+        contract["primary_goal"] = overrides["primary_goal"].strip()
+    else:
+        contract["primary_goal"] = (
+            "advance_story" if contract["advance_story"]
+            else ("spend_ap" if contract["spend_ap_until_empty"] else "generic")
+        )
+    if "forbid_ap_burn_detour" not in overrides:
+        contract["forbid_ap_burn_detour"] = contract["advance_story"]
+    return contract
 
 
 def _parse_reported_ap(text: str) -> tuple[int, int | None] | None:
@@ -710,11 +790,17 @@ def _evaluate_goal_completion(
 ) -> dict:
     """Deterministic P0-2 goal-completion verifier for final report exit.
 
-    Never lets a task like "推进终章主线，直到AP用完" end with ``status="done"`` when
-    AP >= threshold (e.g. 145/142), total_clears == 0, or the model unilaterally wrote
-    "停在本关/下次再打" without a real hard blocker.
+    A story task needs verifiable story clears (AP<25 is only its attempt budget).
+    A pure spend-AP task needs AP exhaustion; a one-shot task needs one verified
+    clear and never accepts AP exhaustion as a substitute. Missing evidence or
+    side-quest AP burning can never turn an unfinished goal into ``done``.
     """
-    contract = ledger.get("goal_contract") or _extract_task_goal_contract(task)
+    # Re-derive from the current task text so one-shot / cost wording and
+    # explicit payload overrides apply even when an older run_ledger carries a
+    # stale goal_contract (e.g. T-020's spend_ap contract).
+    contract = _extract_task_goal_contract(task)
+    if not (task.get("title") or task.get("kind") or task.get("params") or task.get("payload")):
+        contract = ledger.get("goal_contract") or contract
     total_clears = int(ledger.get("total_clears") or 0)
     total_retreats = int(ledger.get("total_retreats") or 0)
     story_clears = int(ledger.get("story_clears") or 0)
@@ -735,7 +821,10 @@ def _evaluate_goal_completion(
     self_admits_unfinished = bool(_UNFINISHED_SELF_REPORT_RE.search(final_text))
 
     reasons: list[str] = []
-    if contract.get("spend_ap_until_empty"):
+    # An advance-story task treats AP<25 as an attempt budget, not a completion
+    # condition: real story clears decide it. Only a pure spend-AP task is
+    # required to show AP exhaustion here.
+    if contract.get("spend_ap_until_empty") and not contract.get("advance_story"):
         if reported_ap is not None and reported_ap >= threshold:
             reasons.append(
                 f"任务要求消耗 AP 直到用完（阈值 <{threshold}），但当前仍剩余 AP {reported_ap}"
@@ -749,11 +838,13 @@ def _evaluate_goal_completion(
     min_clears = int(contract.get("min_clears_expected") or 0)
     if contract.get("advance_story"):
         if story_clears < max(1, min_clears):
+            ap_note = f"当前仍剩余 AP {reported_ap}；" if reported_ap is not None else ""
             reasons.append(
                 f"任务要求推进主线，但程序未记录到可归属主线的通关"
                 f"（story_clears={story_clears}，总通关 {total_clears}，"
                 f"非主线 clear {side_clears}，未归类 clear {unclassified_clears}）。"
-                "总通关数或种火通关不能替代主线进度。"
+                f"总通关数或种火通关不能替代主线进度；{ap_note}AP<{threshold} 仅是尝试预算，"
+                "不是完成条件，AP 耗尽也不能替代主线通关。"
             )
         if side_clears or unclassified_clears:
             reasons.append(
@@ -762,8 +853,10 @@ def _evaluate_goal_completion(
                 "若当前主线卡关，请停止并报告明确 blocker，不要改刷种火等本凑指标。"
             )
     elif min_clears > 0 and total_clears < min_clears:
-        # Only allow early completion if AP is truly exhausted (and not still >= threshold)
-        if not (ap_exhausted_signal and (reported_ap is None or reported_ap < threshold)):
+        # A one-shot contract explicitly requires its verified clear; AP exhaustion
+        # cannot substitute for it. Other minimum-clear goals keep the old leniency.
+        if contract.get("one_shot") or not (
+                ap_exhausted_signal and (reported_ap is None or reported_ap < threshold)):
             reasons.append(
                 f"任务期望至少完成 {min_clears} 次核验通关，但当前实际通关 {total_clears} 次"
                 + (f"（撤退 {total_retreats} 次）" if total_retreats else "")
@@ -939,7 +1032,7 @@ def _format_verified_summary(ledger: dict, total_steps: int) -> str:
     if ref.get("party"):
         lines.append(f"- 本场核验编队（{len(ref['party'])} 人）：{', '.join(ref['party'])}")
     elif ref.get("max_field_servants"):
-        lines.append(f"- 本场观测场上人数：最多 {ref['max_field_servants']} 人（未调用 prepare_battle / register_party 登记完整名单）")
+        lines.append(f"- 本场观测场上人数：最多 {ref['max_field_servants']} 人（未调用 register_party 登记完整名单）")
     if ref.get("scripts_used"):
         lines.append(f"- 使用内置脚本：{', '.join(ref['scripts_used'])}")
     if ref.get("continues"):
@@ -950,13 +1043,16 @@ def _format_verified_summary(ledger: dict, total_steps: int) -> str:
 
 
 async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
-    from . import enemy_index, script_trace, server
+    from . import script_trace, server
     from . import windows_actions as wa
 
     # Always start a task with clean per-battle context (prevents stale _brief bleed).
     server.reset_battle_context(reset_bridge=False)
 
+    goal_contract = _extract_task_goal_contract(task)
     prompt = tasks.prompt(task) + "\n\n" + WINDOWS_WORKFLOW_HINT
+    if goal_contract["advance_story"]:
+        prompt += "\n主线规划前已读取 index_chapters()，以下为历史记录，以实机画面为准。\n" + server.index_chapters()[:4000]
     wa.start_session(session_id, prompt)
     tools_raw = await server.mcp.list_tools()
     tools = [
@@ -994,13 +1090,11 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
     pending_enemy_save = None
     clear_epoch = 0
     battle_settled_in_epoch = False
-    last_auto_candidate_id: str | None = None
     report_retries = 0
     goal_retries = 0
     blocked_subgoal_seen = False
     terminal_status = "done"
     terminal_error: str | None = None
-    goal_contract = _extract_task_goal_contract(task)
     task_max_continues, fight_max_continues = _resolve_continue_budget(task)
     battle_trace = script_trace.new_trace(
         start_step=0, clear_epoch=0, task_title=str(task.get("title") or "")
@@ -1215,6 +1309,9 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                 consecutive_failures += 1
                 total_failures += 1
                 signature = (text or "")[:180].strip().lower()
+                if name == "act" and _ACT_SCREEN_ERROR in signature:
+                    signature = _ACT_SCREEN_ERROR
+                    auto_notice = "战斗指令界面尚未就绪。请先 wait / look 确认进入指令界面，再核对技能状态后操作。"
                 failure_counts[signature] = failure_counts.get(signature, 0) + 1
                 if (consecutive_failures >= 5 or failure_counts[signature] >= 3
                         or total_failures >= 20):
@@ -1227,6 +1324,10 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                 continue
 
             consecutive_failures = 0
+            # A confirmed successful retry resolves this tool's previous transient
+            # failures. Unrelated look/wait calls do not reset a stuck action.
+            if name == "act":
+                failure_counts.pop(_ACT_SCREEN_ERROR, None)
             if name == "refill_ap":
                 run_ledger["apples_used"] += 1
 
@@ -1245,7 +1346,6 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                     run_ledger["current_fight"]["continues"] += 1
                     run_ledger["total_continues"] += 1
                 battle_settled_in_epoch = False
-                last_auto_candidate_id = None
                 in_battle_session = True
                 battle_saw_withdraw = False
                 if not party_hint_sent_in_epoch and not run_ledger["current_fight"]["party"]:
@@ -1282,8 +1382,6 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                 battle_saw_result = True
 
             _update_fight_facts(run_ledger["current_fight"], name, args, result_state, text)
-            if run_ledger["current_fight"]["party"]:
-                server.set_active_party(run_ledger["current_fight"]["party"])
             if (run_ledger["current_fight"]["party"]
                     or run_ledger["current_fight"]["max_field_servants"] > 0
                     or run_ledger["current_fight"]["scripts_used"]):
@@ -1291,22 +1389,6 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
 
             script_trace.observe(battle_trace, step=step, tool=name, args=args,
                                  result_state=result_state, text=text, error=False)
-
-            # Backfill metadata from record_flow_index into the just-extracted candidate
-            # (fixes the timing gap where advance->repeat already cleared battle_trace).
-            if name == "record_flow_index" and last_auto_candidate_id:
-                try:
-                    enemy_index.enrich_script(
-                        last_auto_candidate_id,
-                        party=args.get("party"),
-                        ces=args.get("ces"),
-                        support_criteria=args.get("support"),
-                        mystic_code=args.get("mystic_code"),
-                        quest_id=args.get("quest_id"),
-                        notes=args.get("note"),
-                    )
-                except Exception:
-                    pass
 
             clear_count = 0 if withdraw_retreat else _detect_settlement(
                 name,
@@ -1410,18 +1492,16 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                         and script_trace.manual_action_count(battle_trace) > 0):
                     try:
                         learned = script_trace.persist_candidate(battle_trace)
-                        last_auto_candidate_id = learned.get("id")
                         auto_candidates.append(learned)
-                        wa.append_event({"kind": "say", "text": (
-                            f"已自动提炼候选脚本 {learned.get('id')}（tier={learned.get('tier')}, "
-                            f"{learned.get('candidate_kind')}, {learned.get('turn_count')}回合）；"
-                            "候选不会直接替代 verified。")})
                         auto_notice = (
-                            f"【自动提炼】已把本轮手动通关轨迹自动存为候选脚本 "
-                            f"{learned.get('id')}（tier=candidate, {learned.get('candidate_kind')}, "
-                            f"{learned.get('turn_count')}回合）。若已确认比现有方案更优，可调用 "
-                            "update_and_optimize_script 升级；否则无需重复 save_enemy_script。"
+                            f"已从本轮手动通关轨迹提炼候选脚本 {learned.get('id')}"
+                            f"（{learned.get('candidate_kind')}，{learned.get('turn_count')}回合）。"
                         )
+                        if learned.get("active"):
+                            auto_notice += "候选仅供试验，验证后才可升级，无需重复保存。"
+                        else:
+                            auto_notice += "候选已停用，仅供复盘。不得根据推荐阵容补写或升级。"
+                        wa.append_event({"kind": "say", "text": auto_notice})
                         pending_enemy_save = None
                         enemy_lookup_miss = None
                     except Exception as exc:
@@ -1449,6 +1529,10 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
                 )
                 auto_notice = (auto_notice + "\n" + boundary) if auto_notice else boundary
 
+            if goal_contract["advance_story"] and new_screen == "menu" and last_screen != "menu":
+                chapter_tip = ("如画面是主线地图或关卡列表，请先调用 record_chapter_index "
+                               "记录可见进度和下一节点，未知项留空。")
+                auto_notice = (auto_notice + "\n" + chapter_tip) if auto_notice else chapter_tip
             if new_screen:
                 last_screen = new_screen
 
@@ -1518,28 +1602,31 @@ async def _run_task_async(task: dict, settings: dict, session_id: str) -> dict:
     }
 
 
-def run_task(task: dict) -> dict:
-    """Run one queue task through the configured OpenAI-compatible model API (no DSH)."""
-    started = time.time()
-    session_id = "api-" + uuid.uuid4().hex[:12]
-    tasks.update(task["id"], status="running", started=started, session=session_id)
-    try:
-        settings = load_settings()
-        _configure_game_env()
-        fields = asyncio.run(_run_task_async(task, settings, session_id))
-    except Exception as exc:
-        failure = getattr(exc, "failure", None)
-        fields = {"status": "failed", "finished": time.time(), "exit": None, "report": "",
-                  "session": session_id, "error": f"{type(exc).__name__}: {exc}"[:4000], "turns": 0,
-                  "log": None, "failure_kind": getattr(exc, "failure_kind", "exception"),
-                  "failure": failure}
+def run_task(task: dict, *, allow_model=False) -> dict:
+    """Dispatch before reading any model configuration. No fallback from a local order."""
+    local = task["kind"] == "fixed" or not allow_model
+    session = ("fixed-" if local else "api-") + uuid.uuid4().hex[:12]
+    task = tasks.begin_attempt(task["id"], session)
+    with attempts.Attempt(task["id"], session, local) as attempt:
         try:
-            from . import windows_actions as wa
-            wa.append_event({"kind": "say", "text": "错误：" + str(exc)[:2000]})
-        except Exception:
-            pass
-    tasks.update(task["id"], **fields)
-    return fields
+            if task["kind"] == "fixed":
+                from . import fixed_runner
+                fields = fixed_runner.run(task, attempt, _configure_game_env)
+            elif local:
+                fields = dict(status="blocked", report="任务缺少本地路线，未调用模型", exit=2)
+            else:
+                settings = load_settings()
+                _configure_game_env()
+                fields = asyncio.run(_run_task_async(task, settings, session))
+        except Exception as exc:
+            fields = {"status": "failed", "exit": None, "report": "",
+                      "error": f"{type(exc).__name__}: {exc}"[:4000],
+                      "failure_kind": getattr(exc, "failure_kind", "exception"),
+                      "failure": getattr(exc, "failure", None)}
+        fields.update(session=session, finished=time.time(), **attempt.totals())
+        attempt.event("finish", status=fields["status"], **attempt.totals())
+        tasks.update_attempt(task["id"], session, **fields)
+        return fields
 
 
 def main() -> None:
@@ -1550,12 +1637,14 @@ def main() -> None:
     STATE_FILE.write_text(json.dumps({"status": "running", "pid": os.getpid(), "started": started}, ensure_ascii=False),
                           encoding="utf-8")
     try:
-        while True:
-            task = next((t for t in tasks.load() if t["status"] == "queued"), None)
-            if task is None:
-                break
+        legacy = os.environ.get("FGO_WORKER_MODE") == "legacy"
+        # Freeze the batch. A newly added or retried order cannot join a paid run.
+        batch = [t for t in tasks.load() if t["status"] == "queued" and (t["kind"] != "fixed") == legacy]
+        for task in batch:
             try:
-                run_task(task)
+                result = run_task(task, allow_model=legacy)
+                if not legacy and result["status"] != "done":
+                    break
             except Exception as exc:
                 tasks.update(task["id"], status="failed", finished=time.time(),
                              error=f"{type(exc).__name__}: {exc}")
@@ -1619,13 +1708,14 @@ def is_running() -> bool:
     return False
 
 
-def start() -> int:
+def start(*, legacy=False) -> int:
     """Start the hidden worker process; returns its PID. Caller should check is_running first."""
     if is_running():
         raise RuntimeError("the Windows queue runner is already running")
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log = LOG_DIR / f"queue-runner-{time.strftime('%Y%m%d-%H%M%S')}.log"
     env = os.environ.copy()
+    env["FGO_WORKER_MODE"] = "legacy" if legacy else "fixed"
     env["PYTHONPATH"] = str(PROJECT / "src") + os.pathsep + env.get("PYTHONPATH", "")
     flags = 0
     if os.name == "nt":

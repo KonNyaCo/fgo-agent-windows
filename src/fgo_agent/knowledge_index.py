@@ -43,6 +43,43 @@ def _load(path, key):
     return {"version": 1, key: []}
 
 
+def _backfill_flow_metadata(doc: dict) -> bool:
+    """Upgrade pre-P5 flow rows in memory and persistable form.
+
+    Older rows have an ``updated`` timestamp but no verification timestamp or
+    Atlas digest.  Their first read establishes the current Atlas digest as
+    the baseline, so a later Atlas change can invalidate them deterministically.
+    """
+    changed = False
+    for flow in doc.get("flows", []):
+        if not isinstance(flow, dict):
+            continue
+        active = flow.get("active")
+        if not isinstance(active, dict):
+            continue
+        if not active.get("last_verified_at"):
+            history = flow.get("history") or []
+            last_history = history[-1] if history else None
+            history_time = last_history.get("time") if isinstance(last_history, dict) else None
+            verified_at = active.get("updated") or history_time or flow.get("updated")
+            if verified_at:
+                active["last_verified_at"] = verified_at
+                changed = True
+        if "atlas_digest" not in active:
+            digest = index_health.atlas_quest_digest(flow.get("quest_id"))
+            if digest:
+                active["atlas_digest"] = digest
+                changed = True
+    return changed
+
+
+def _load_flows() -> dict:
+    doc = _load(FLOWS_FILE, "flows")
+    if _backfill_flow_metadata(doc):
+        _save(FLOWS_FILE, doc)
+    return doc
+
+
 def _save(path, data):
     INDEX_DIR.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
@@ -73,7 +110,8 @@ def list_chapters(include_stale: bool = False, now: float | None = None,
     return sorted(out, key=lambda x: x.get("last_seen") or "", reverse=True)
 
 
-def upsert_chapter(title, main_count=None, free_count=None, quests=None, notes=None, screenshot=None):
+def upsert_chapter(title, main_count=None, free_count=None, quests=None, notes=None, screenshot=None,
+                   *, progress=None, next_quest=None, cleared_quests=None):
     title = str(title or "").strip()
     if not title:
         raise ValueError("chapter title is required")
@@ -84,7 +122,7 @@ def upsert_chapter(title, main_count=None, free_count=None, quests=None, notes=N
         ev = next((x for x in doc["chapters"] if x.get("id") == eid), None)
         if ev is None:
             ev = {"id": eid, "title": title, "first_seen": now, "last_seen": now,
-                  "seen_count": 0, "main_count": 0, "free_count": 0, "quests": [],
+                  "seen_count": 0, "main_count": None, "free_count": None, "quests": [],
                   "notes": "", "cover_image": None, "latest_image": None}
             doc["chapters"].append(ev)
         ev["last_seen"] = now
@@ -101,17 +139,34 @@ def upsert_chapter(title, main_count=None, free_count=None, quests=None, notes=N
             ev["free_count"] = max(0, int(free_count))
         if notes is not None:
             ev["notes"] = str(notes)
+        if progress is not None:
+            ev["progress"] = str(progress).strip()
+        if next_quest is not None:
+            ev["next_quest"] = str(next_quest).strip()
         if screenshot:
             if not ev.get("cover_image"):
                 ev["cover_image"] = _image("chapters", eid, "cover", screenshot)
             ev["latest_image"] = _image("chapters", eid, "latest", screenshot)
-        names = {_norm(q.get("name", "")) for q in ev.get("quests", [])}
-        for q in quests or []:
-            name = str(q).strip()
-            if not name or _norm(name) in names:
+        by_name = {_norm(q.get("name", "")): q for q in ev["quests"]}
+        cleared = {_norm(q) for q in cleared_quests or []}
+        for raw in [*(quests or []), *(cleared_quests or []), next_quest or ""]:
+            name = str(raw).strip()
+            key = _norm(name)
+            if not name:
                 continue
-            ev.setdefault("quests", []).append({"name": name, "status": "unexplored"})
-            names.add(_norm(name))
+            if key not in by_name:
+                by_name[key] = {"name": name, "status": "unexplored"}
+                ev["quests"].append(by_name[key])
+            if key in cleared:
+                by_name[key]["status"] = "cleared"
+        current = _norm(ev.get("next_quest") or "")
+        if current in cleared:
+            ev["next_quest"] = ""
+        elif current in by_name and by_name[current]["status"] == "unexplored":
+            by_name[current]["status"] = "next"
+        for key, row in by_name.items():
+            if key != current and row["status"] == "next":
+                row["status"] = "unknown"
         ev["revision"] = int(ev.get("revision") or 0) + 1
         _save(CHAPTERS_FILE, doc)
         index_revisions.snapshot(INDEX_DIR, "chapters", ev, "upsert_chapter")
@@ -151,7 +206,7 @@ def record_flow(quest_id, party=None, ces=None, support="", mystic_code="", skil
     now_rec = {"time": now, "outcome": outcome, "turns": int(turns or 0),
                "steps": int(steps or 0), "used_spells": bool(used_spells), "note": note}
     with _lock:
-        doc = _load(FLOWS_FILE, "flows")
+        doc = _load_flows()
         old = next((f for f in doc["flows"] if str(f.get("quest_id")) == qid), None)
         if old is None:
             old = {"quest_id": qid, "active": None, "fail_count": 0, "history": []}
@@ -195,6 +250,15 @@ def record_flow(quest_id, party=None, ces=None, support="", mystic_code="", skil
         accepted = prev is None or rank(candidate) > rank(prev)
         if accepted:
             old["active"] = candidate
+        else:
+            # A successful re-run verifies the retained best solution too.
+            # Refreshing its timestamp and Atlas digest prevents an older
+            # solution from remaining stale after a valid current run.
+            prev["last_verified_at"] = now
+            if candidate.get("atlas_digest"):
+                prev["atlas_digest"] = candidate["atlas_digest"]
+            prev["stale"] = False
+            prev["invalidated_reason"] = None
         _save_flow_record(doc, old, "record_flow_accept" if accepted else "record_flow_reject")
         return {"accepted": accepted, "quest_id": qid, "active": old.get("active"),
                 "reason": "new best activated" if accepted else "not better; existing best kept"}
@@ -203,7 +267,7 @@ def record_flow(quest_id, party=None, ces=None, support="", mystic_code="", skil
 def list_flows(quest_id=None, include_stale: bool = False, now: float | None = None,
                check_atlas: bool = True, include_archived: bool = False):
     with _lock:
-        flows = list(_load(FLOWS_FILE, "flows")["flows"])
+        flows = list(_load_flows()["flows"])
     if quest_id is not None:
         flows = [f for f in flows if str(f.get("quest_id")) == str(quest_id)]
     out = []

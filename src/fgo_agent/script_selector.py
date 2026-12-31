@@ -14,64 +14,74 @@ import re
 import unicodedata
 from pathlib import Path
 
-from . import board, enemy_index, knowledge_index, memory, runtime_profile, strategy_index, support_index, team_templates
+from . import plan_check, board, enemy_index, knowledge_index, memory, runtime_profile, strategy_index, support_index, team_synergy, team_templates
 
 
 def _norm(text: object) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or ""))).casefold()
 
 
-def _owned_index() -> tuple[set[str], set[str]]:
-    """Return (owned_collection_nos, owned_normalized_names) from local roster.json."""
-    entries = memory._load()
-    nos = {str(k) for k in entries.keys()}
-    names = {_norm(v.get("name")) for v in entries.values() if isinstance(v, dict) and v.get("name")}
-    return nos, names
-
-
 def _is_support_text(name: str) -> bool:
-    low = str(name or "").strip().lower()
-    return any(tok in low for tok in ("support", "assist", "助战", "好友"))
+    return bool(re.match(r"^(?:support\b|assist\b|助战|好友)", name.strip(), re.I))
+
+
+# Unambiguous aliases appearing in this project's local CN presets. Never infer a
+# variant from a partial name (both 284 and 386 may be named "Altria Caster").
+_PRESET_IDS = {
+    "阿尔托莉雅·Caster": 284, "埃列什基伽勒(Beast)": 417, "光之高扬斯卡娅": 314,
+    "尼托克丽丝": 120, "诸葛孔明〔埃尔梅罗Ⅱ世〕": 37, "千子村正": 302, "贞德〔Alter〕": 106,
+    "玛丽·安托瓦内特〔Alter〕": 407, "奥伯龙": 316, "谜之兰丸X": 328, "雨之魔女梣": 385,
+    "伊吹童子(Berserker)": 355, "梅林": 150, "贞德·Alter·Santa·Lily": 141,
+    "阿尔托莉雅·卡斯特(Berserker)": 386, "Mash": 1,
+}
+_ALIASES = {_norm(k): str(v) for k, v in _PRESET_IDS.items()}
 
 
 def _party_owned_stats(party: list[str], assist_slot: int | None = None) -> dict:
-    """Measure how many non-support party members exist in the user's roster."""
-    nos, names = _owned_index()
-    if not nos and not names:
-        return {"roster_available": False, "owned_count": 0, "required_count": 0,
-                "coverage": None, "missing": []}
-    required = []
-    for idx, raw in enumerate(party or []):
+    """Resolve explicit IDs first. Free text and levels cannot override a conflicting ID."""
+    box = memory._load()
+    names = {}
+    for key, member in box.items():
+        if isinstance(member, dict) and member.get("name"):
+            names.setdefault(_norm(member["name"]), []).append(str(key))
+    required, missing, owned, supports = [], [], set(), []
+    for pos, raw in enumerate(party or [], 1):
         name = str(raw or "").strip()
         if not name:
             continue
-        if assist_slot is not None and (idx + 1) == int(assist_slot):
+        if pos == assist_slot or (assist_slot is None and _is_support_text(name)):
+            supports.append(pos)
             continue
-        if _is_support_text(name):
-            continue
-        # Strip "+ CE" suffixes used in saved farm plans.
-        clean = name.split("+", 1)[0].strip()
+        clean = unicodedata.normalize("NFKC", name.split("+", 1)[0].strip())
         required.append(clean)
-    if not required:
-        return {"roster_available": True, "owned_count": 0, "required_count": 0,
-                "coverage": 1.0, "missing": []}
-    owned_count = 0
-    missing = []
-    for member in required:
-        m = re.search(r"#?(\d{1,4})\b", member)
-        n_norm = _norm(member)
-        hit = (m and m.group(1) in nos) or any(n_norm and (n_norm in on or on in n_norm) for on in names)
-        if hit:
-            owned_count += 1
+        ids = re.findall(r"#(\d+)(?!\d)", clean)
+        prefix = re.match(r"^(\d+)(?=\s|$)", clean)
+        if prefix:
+            ids.append(prefix[1])
+        if not ids and "#" not in clean:
+            alias = _ALIASES.get(_norm(clean))
+            ids = [alias] if alias else names.get(_norm(clean), [])
+        number = ids[0] if len(set(ids)) == 1 else None
+        if number not in box or number in owned:
+            missing.append(clean)
         else:
-            missing.append(member)
-    return {
-        "roster_available": True,
-        "owned_count": owned_count,
-        "required_count": len(required),
-        "coverage": round(owned_count / len(required), 3),
-        "missing": missing,
-    }
+            owned.add(number)
+    return {"roster_available": bool(box), "owned_count": len(owned), "required_count": len(required),
+            "coverage": round(len(owned) / len(required), 3) if required and box else None,
+            "missing": missing, "support_slots": supports, "owned_ids": sorted(owned),
+            "ready": bool(box and required and not missing and len(supports) <= 1)}
+
+
+def _blocker(plan, check, support, shape=None, hp=None):
+    if not check["ready"]:
+        return "Box 不可用或编队未核实"
+    if problem := plan_check.issue(plan.get("skill_command"), shape=shape, hp=hp):
+        return problem
+    if plan.get("used_spells"):
+        return "历史方案使用令咒"
+    if (check["support_slots"] or plan.get("support") or plan.get("support_criteria")) and not support["indexed"]:
+        return "未命中助战模板"
+    return None
 
 
 def _support_ready(support_desc: str) -> dict:
@@ -80,8 +90,17 @@ def _support_ready(support_desc: str) -> dict:
     if not desc:
         return {"indexed": False, "matches": 0}
     entries = support_index.list_entries()
-    d_norm = _norm(desc)
-    hits = [e for e in entries if _norm(e.get("servant")) and _norm(e.get("servant")) in d_norm]
+    level = re.search(r"\blv\.?\s*(\d+)", desc, re.I)
+    np = re.search(r"\bnp\s*(\d+)", desc, re.I)
+    skills = re.search(r"\b(\d{1,2})/(\d{1,2})/(\d{1,2})\b", desc)
+    name = re.split(r"\s+(?:lv\.?\s*\d|np\s*\d|\d+/|\+)", desc, maxsplit=1, flags=re.I)[0]
+    name = re.sub(r"^(?:好友|助战|support\b|assist\b)\s*", "", name, flags=re.I)
+    hits = [e for e in entries if not e.get("archived") and e.get("active", True)
+            and _norm(e.get("servant") or "") == _norm(name) and name
+            and support_index.matches(e, name, desc.split("+", 1)[1].strip() if "+" in desc else None,
+                                      int(level[1]) if level else None,
+                                      list(map(int, skills.groups())) if skills else None,
+                                      int(np[1]) if np else 0)]
     return {"indexed": bool(hits), "matches": len(hits),
             "sample_ids": [e.get("id") for e in hits[:3]]}
 
@@ -113,10 +132,13 @@ def select_quest_script(
         if isinstance(best, dict) and str(best.get("skill_command") or "").strip():
             sup_info = _support_ready(best.get("support") or "")
             pcheck = _party_owned_stats(best.get("party") or [])
-            roster_ok = not (pcheck["roster_available"] and pcheck["coverage"] is not None and pcheck["coverage"] < 1.0)
+            roster_ok = pcheck["ready"]
+            blocker = _blocker(best, pcheck, sup_info, shape, hp_per_wave)
+            if not best.get("verified_count"):
+                blocker = "未验证的关卡流程"
             return {
-                "mode": "full_script" if roster_ok else "script_missing_servants",
-                "can_run_full_script": roster_ok,
+                "mode": "full_script" if not blocker else ("script_blocked" if roster_ok else "script_missing_servants"),
+                "can_run_full_script": not blocker, "blocked_reason": blocker,
                 "source": "knowledge_flow",
                 "executor": "farm_battle",
                 "quest_id": str(quest_id),
@@ -131,8 +153,7 @@ def select_quest_script(
                 "party_check": pcheck,
                 "instruction": (
                     "直接按该最优周回方案编队选助战，进战斗后调用 farm_battle(skill_command) 全自动刷完，不要逐回合手操。"
-                    if roster_ok
-                    else f"命中最优周回方案但当前账号缺少从者 {pcheck['missing']}，请先通过 select_formation_script 寻找可替代编队或人工补位。"
+                    if not blocker else f"禁止自动执行。{blocker}，请核对编队、助战和命令。"
                 ),
             }
 
@@ -141,24 +162,25 @@ def select_quest_script(
     matched_farm = None
     if quest_id is not None and str(quest_id).strip():
         matched_farm = next((p for p in saved_farms if str(p.get("quest_id")) == str(quest_id)), None)
-    if matched_farm is None and quest_name:
+    if matched_farm is None and quest_id is None and quest_name:
         qn = _norm(quest_name)
-        matched_farm = next(
-            (p for p in saved_farms if qn and qn in _norm(p.get("quest_name") or "")),
-            None,
-        )
+        matches = [p for p in saved_farms if qn and qn == _norm(p.get("quest_name") or "")]
+        matched_farm = matches[0] if len(matches) == 1 else None
     if matched_farm and str(matched_farm.get("skill_command") or "").strip():
-        verified = bool(matched_farm.get("verified", True))
+        verified = matched_farm.get("verified") is True
         candidates_considered.append({"source": "saved_farm", "quest_id": matched_farm.get("quest_id"),
                                       "verified": verified, "turns": matched_farm.get("turns")})
         if verified or include_candidates:
             sup_info = _support_ready(matched_farm.get("support") or "")
             pcheck = _party_owned_stats(matched_farm.get("party") or [])
-            roster_ok = not (pcheck["roster_available"] and pcheck["coverage"] is not None and pcheck["coverage"] < 1.0)
-            can_run = verified and roster_ok
+            roster_ok = pcheck["ready"]
+            blocker = _blocker(matched_farm, pcheck, sup_info, shape, hp_per_wave)
+            if not verified or quest_id is None:
+                blocker = "缺少已验证的关卡 ID"
+            can_run = not blocker
             return {
                 "mode": ("full_script" if can_run else ("script_missing_servants" if not roster_ok else "script_trial")),
-                "can_run_full_script": can_run,
+                "can_run_full_script": can_run, "blocked_reason": blocker,
                 "source": "saved_farm",
                 "executor": "farm_battle",
                 "quest_id": matched_farm.get("quest_id"),
@@ -172,8 +194,7 @@ def select_quest_script(
                 "party_check": pcheck,
                 "instruction": (
                     "已命中本关保存的周回计划：直接复用编队与助战，进战斗调用 farm_battle(skill_command)，结束后调用 record_farm_result。"
-                    if roster_ok
-                    else f"命中已保存周回计划但当前账号缺少从者 {pcheck['missing']}，请先通过 select_formation_script 寻找可替代编队。"
+                    if can_run else f"禁止自动执行。{blocker}，请核对编队、助战和命令。"
                 ),
             }
 
@@ -185,68 +206,50 @@ def select_quest_script(
             include_candidates=True if include_candidates else None,
             support_available=support_available,
         )
-        if rows:
-            top = rows[0]
+        for top in rows:
             has_cmd = bool(str(top.get("skill_command") or "").strip())
-            has_turn_script = bool(top.get("turn_script"))
-            is_verified = top.get("tier") == "verified"
-            sup_info = _support_ready(top.get("support_criteria") or "")
-            if has_cmd:
-                return {
-                    "mode": "full_script" if is_verified else "script_trial",
-                    "can_run_full_script": is_verified,
-                    "source": "enemy_script",
-                    "executor": "execute_enemy_script",
-                    "script_id": top.get("id"),
-                    "name": top.get("name"),
-                    "tier": top.get("tier"),
-                    "shape": top.get("shape"),
-                    "hp_per_wave": top.get("hp_per_wave"),
-                    "skill_command": top.get("skill_command"),
-                    "party": top.get("party") or [],
-                    "ces": top.get("ces") or [],
-                    "support": top.get("support_criteria") or "",
-                    "mystic_code": top.get("mystic_code") or "",
-                    "predicted_turns": top.get("predicted_turns"),
-                    "why_selected": top.get("why_selected"),
-                    "support_template": sup_info,
-                    "party_check": _party_owned_stats(top.get("party") or []),
-                    "instruction": (
-                        "已命中敌阵索引脚本：直接按 party/ces/support 入场，在战斗画面调用 "
-                        f"execute_enemy_script({top.get('id')!r}) 整场自动执行，禁止逐回合手操。"
-                    ),
-                }
-            if has_turn_script:
-                return {
-                    "mode": "turn_script_trial",
-                    "can_run_full_script": False,
-                    "source": "enemy_script",
-                    "executor": "execute_turn_script",
-                    "script_id": top.get("id"),
-                    "name": top.get("name"),
-                    "tier": top.get("tier"),
-                    "party": top.get("party") or [],
-                    "ces": top.get("ces") or [],
-                    "support": top.get("support_criteria") or "",
-                    "mystic_code": top.get("mystic_code") or "",
-                    "predicted_turns": top.get("predicted_turns"),
-                    "why_selected": top.get("why_selected"),
-                    "instruction": (
-                        "命中候选回合脚本：入场后调用 "
-                        f"execute_turn_script({top.get('id')!r}) 试验回放；若能精简为纯宝具轴则用 "
-                        "update_and_optimize_script 升级为 FGA 全自动脚本。"
-                    ),
-                }
+            if not has_cmd and not top.get("turn_script"):
+                continue
+            check = _party_owned_stats(top.get("party") or [])
+            if check["missing"]:
+                candidates_considered.append({"source": "enemy_script", "id": top.get("id"),
+                                              "missing": check["missing"]})
+                continue
+            support = _support_ready(top.get("support_criteria") or "")
+            blocker = _blocker(top, check, support, shape, hp_per_wave) if has_cmd else "仅有回合记录"
+            full = (not blocker and top.get("tier") == "verified" and not top.get("trial_only")
+                    and shape != "*" and shape == top.get("shape") and bool(hp_per_wave)
+                    and hp_per_wave == top.get("hp_per_wave")
+                    and (quest_id is None or str(quest_id) == str(top.get("quest_id"))))
+            executor = "execute_enemy_script" if has_cmd else "execute_turn_script"
+            return {
+                "mode": "full_script" if full else ("script_trial" if has_cmd else "turn_script_trial"),
+                "can_run_full_script": full, "trial_only": not full,
+                "source": "enemy_script", "executor": executor, "script_id": top.get("id"),
+                **{k: top.get(k) for k in ("name", "tier", "shape", "hp_per_wave",
+                                           "predicted_turns", "why_selected")},
+                "skill_command": top.get("skill_command") or "",
+                "party": top.get("party") or [], "ces": top.get("ces") or [],
+                "support": top.get("support_criteria") or "",
+                "mystic_code": top.get("mystic_code") or "",
+                "support_template": support, "blocked_reason": blocker,
+                "party_check": check,
+                "instruction": ("核对编队、礼装和助战后调用 execute_enemy_script。"
+                                if full else "仅供试验，需先核对实际编队、敌方机制与行动条件，禁止直接全自动执行。"),
+            }
 
+    # Conditional observations inform planning only, never the full-script flag.
+    synergies = team_synergy.lookup(quest_name or "")
     # 4. Stored story / boss walkthrough guide (including failure lessons & external_unverified)
-    guides = strategy_index.lookup_guide(quest_id=quest_id, query=quest_name, limit=3)
+    guides = (strategy_index.lookup_guide(quest_id=quest_id, query=quest_name, limit=3)
+              if quest_name or quest_id is not None else [])
     if guides:
         top_g = guides[0]
         vstat = str(top_g.get("verification_status") or "")
         if vstat == "failure_lesson":
             inst = (
                 "尚无可复用的全自动周回脚本，但命中了本关【历史失败教训/陷阱记录】（unverified）："
-                "请先阅读其中的撤退原因与机制陷阱，必要时用 lookup_web_guide 查日服攻略并重建克制编队，避免重蹈覆辙。"
+                "未验证推测可能有误，已隔离正文。请核实游戏内提示并用 lookup_web_guide 查攻略。"
             )
         elif vstat == "external_unverified":
             inst = (
@@ -261,6 +264,7 @@ def select_quest_script(
             "source": "quest_guide",
             "guide_status": vstat or ("verified" if top_g.get("verified") else "unverified"),
             "executor": "ai_manual",
+            "team_synergies": synergies,
             "guide": top_g,
             "other_guides": len(guides) - 1,
             "candidates_considered": candidates_considered,
@@ -269,6 +273,7 @@ def select_quest_script(
 
     return {
         "mode": "ai_reasoning",
+        "team_synergies": synergies,
         "can_run_full_script": False,
         "source": None,
         "executor": "ai_manual",
@@ -295,19 +300,32 @@ def select_formation_script(
     q_norm = _norm(query or "")
     class_tokens = [_norm(c) for c in (enemy_classes or []) if str(c or "").strip()]
 
+    # Keep incomplete teams visible for support planning even with owned_only.
+    synergies = team_synergy.lookup(query or "")
+    for case in synergies:
+        if owned_only and case["missing_from_roster"]:
+            continue
+        ranked.append({
+            "source": "team_synergy", "id": case["id"], "name": case["name"],
+            "party": [m["name"] for m in case["frontline"]], "executor": "ai_manual",
+            "verified": False, "can_run_full_script": False, "trial_only": True,
+            "constraints": case["constraints"], "confidence": case["confidence"],
+            "missing": case["missing_from_roster"], "score": 120 if case["missing_from_roster"] else 260,
+        })
+
     # A. Verified enemy scripts matching shape/HP
     if shape:
         for row in enemy_index.lookup(shape, hp_per_wave, include_candidates=True):
             pcheck = _party_owned_stats(row.get("party") or [])
-            if owned_only and pcheck["roster_available"] and pcheck["coverage"] is not None and pcheck["coverage"] < 1.0:
+            if owned_only and not pcheck["ready"]:
                 continue
             has_cmd = bool(str(row.get("skill_command") or "").strip())
-            score = (300 if row.get("tier") == "verified" else 180) + (50 if has_cmd else 0)
+            score = (300 if not row["trial_only"] else 180) + (50 if has_cmd else 0)
             ranked.append({
                 "source": "enemy_script",
                 "id": row.get("id"),
                 "name": row.get("name"),
-                "tier": row.get("tier"),
+                "tier": row.get("tier"), "trial_only": row["trial_only"],
                 "executor": "execute_enemy_script" if has_cmd else "execute_turn_script",
                 "party": row.get("party") or [],
                 "ces": row.get("ces") or [],
@@ -335,7 +353,7 @@ def select_formation_script(
                     continue
                 preset_party = item.get("party") or []
                 pcheck = _party_owned_stats(preset_party)
-                if owned_only and preset_party and pcheck["roster_available"] and pcheck["coverage"] is not None and pcheck["coverage"] < 1.0:
+                if owned_only and preset_party and not pcheck["ready"]:
                     continue
                 class_bonus = sum(20 for ct in class_tokens if ct in blob)
                 ranked.append({
@@ -365,9 +383,9 @@ def select_formation_script(
         if q_norm and q_norm not in blob:
             continue
         team = tpl.get("team") or {}
-        full_party = [x for x in (team.get("front") or []) + (team.get("back") or []) if x]
+        full_party = (team.get("front") or []) + (team.get("back") or [])
         pcheck = _party_owned_stats(full_party, assist_slot=team.get("assist_slot"))
-        if owned_only and pcheck["roster_available"] and pcheck["coverage"] is not None and pcheck["coverage"] < 1.0:
+        if owned_only and not pcheck["ready"]:
             continue
         st = t_state.get(tpl.get("id"), {})
         verified = bool(st.get("verified"))
@@ -391,6 +409,7 @@ def select_formation_script(
     return {
         "count": len(ranked[:limit]),
         "total_candidates": len(ranked),
+        "team_synergies": synergies,
         "formations": ranked[:limit],
         "recommended": ranked[0] if ranked else None,
     }

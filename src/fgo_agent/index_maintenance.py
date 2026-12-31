@@ -43,7 +43,10 @@ def rollback_index(kind: str, item_id: str, revision: int) -> dict:
     k = _kind(kind); item_id = str(item_id); rev = int(revision)
     if k == "enemy_script":
         from . import enemy_index as ei
-        snap = index_revisions.load_snapshot(ei.INDEX_DIR, "enemy_scripts", item_id, rev)
+        try:
+            snap = index_revisions.load_snapshot(ei.INDEX_DIR, "enemy_scripts", item_id, rev)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         if snap is None:
             return {"ok": False, "error": f"no enemy_script revision {rev} for {item_id}"}
         with ei._lock:

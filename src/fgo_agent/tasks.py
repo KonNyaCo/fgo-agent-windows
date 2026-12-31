@@ -106,7 +106,16 @@ def save(tasks: list[dict]) -> None:
 
 def add(kind: str, title: str, payload: dict, apples: int | None = None,
         max_continues: int | None = None) -> dict:
-    if kind not in PROMPTS:
+    if kind == "quests" and isinstance(payload, dict) and isinstance(payload.get("quests"), list):
+        quests = payload["quests"]
+        if len(quests) == 1 and isinstance(quests[0], dict) and "phase" in quests[0]:
+            from .fixed_routes import by_quest
+            kind, payload = "fixed", {"route": by_quest(quests[0]["quest_id"], quests[0]["phase"])}
+    if kind == "fixed":
+        from .fixed_runner import validate_payload
+        payload = validate_payload(payload)
+        apples = max_continues = 0
+    elif kind not in PROMPTS:
         raise ValueError(f"unknown task kind {kind!r}; one of {', '.join(PROMPTS)}")
     task = {"id": uuid.uuid4().hex[:8], "kind": kind, "title": title, "payload": payload,
             "apples": apples, "status": "queued", "created": time.time()}
@@ -127,10 +136,41 @@ def remove(task_id: str) -> None:
             _audit("remove", {"task_id": task_id, "remaining": len(kept)})
 
 
+def _fresh(task: dict) -> dict:
+    # Keep the original order and durable clear count, never a previous attempt's result.
+    stale = {"session", "started", "finished", "error", "report", "turns", "usage_tokens",
+             "usage_unknown", "model_requests", "cost", "failure_kind", "failure", "exit", "log",
+             "auto_candidates", "auto_extraction_errors", "run_ledger", "goal_status"}
+    return {k: v for k, v in task.items() if k not in stale}
+
+
+def begin_attempt(task_id, session):
+    with _queue_lock:
+        items = load()
+        for i, item in enumerate(items):
+            if item["id"] == task_id and item["status"] == "queued":
+                items[i] = dict(_fresh(item), status="running", session=session, started=time.time(),
+                                model_requests=0, usage_tokens=0, usage_unknown=0, turns=0)
+                save(items)
+                return items[i]
+    raise RuntimeError("任务已被移除或状态改变")
+
+
+def update_attempt(task_id, session_id, **fields):
+    with _queue_lock:
+        items = load()
+        for item in items:
+            if item["id"] == task_id and item.get("session") == session_id and item["status"] == "running":
+                item.update(fields)
+                save(items)
+                return True
+    return False
+
+
 def retry(task_id: str) -> None:
     """Put a stopped, failed, or blocked order back in line; the next run starts it in a fresh session."""
     with _queue_lock:
-        save([t | {"status": "queued"} if t["id"] == task_id and t["status"] in ("stopped", "failed", "blocked") else t for t in load()])
+        save([_fresh(t) | {"status": "queued"} if t["id"] == task_id and t["status"] in ("stopped", "failed", "blocked") else t for t in load()])
     _audit("retry", {"task_id": task_id})
 
 

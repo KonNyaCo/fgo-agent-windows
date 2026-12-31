@@ -314,7 +314,7 @@ class Flow(private val app: BridgeComponent) : AutoCloseable {
      * Returns the decision screen; "unknown" when nothing matches and the picture has settled.
      */
     @Synchronized
-    fun advance(timeoutSeconds: Int): String {
+    fun advance(timeoutSeconds: Int, fixed: Boolean = false): String {
         tracker.beginAdvance()
         val deadline = TimeSource.Monotonic.markNow() + timeoutSeconds.seconds
         var previous: Pattern? = null
@@ -331,6 +331,8 @@ class Flow(private val app: BridgeComponent) : AutoCloseable {
                         screens.firstOrNull { tracker.canCheckScreen(it.name) && it.check(this) }
                     }
                 }
+                // A fixed route never skips story or confirms a network retry.
+                if (fixed && match?.name in setOf("story", "connection_retry")) return match!!.name
                 if (match != null) {
                     stillFor = 0
                     unmatchedSince = TimeSource.Monotonic.markNow()
@@ -368,7 +370,11 @@ class Flow(private val app: BridgeComponent) : AutoCloseable {
                             handledInARow = if (match.name == lastHandled) handledInARow + 1 else 1
                             lastHandled = match.name
                             if (tracker.shouldAbortRepeatedHandler(match.name, handledInARow)) return match.name
-                            with(api) { match.handle?.invoke(this) }
+                            with(api) {
+                                if (fixed && match.name in setOf("result", "result_bond"))
+                                    locations.resultClick.click()
+                                else match.handle?.invoke(this)
+                            }
                         }
                     }
                     match.handle != null -> {
@@ -470,6 +476,34 @@ class Flow(private val app: BridgeComponent) : AutoCloseable {
                 }
             }
             locations.battle.screenCheckRegion.exists(images[Images.BattleScreen], 4.seconds)
+        }
+    }
+
+    /** The controller owns navigation, run limits and settlement. FGA owns this turn only. */
+    @Synchronized
+    fun fixedTurn(command: String, wave: Int, turn: Int) {
+        val plan = checkedPlan(command)
+        requireCommandScreen()
+        require(state.stage == wave - 1 && state.turn == turn - 1) { "unexpected battle turn" }
+        require(wave in 1..plan.stages.size && turn in 1..plan.stages[wave - 1].size)
+        val usage = io.github.fate_grand_automata.scripts.modules.AutoSkill(api, plan, caster)
+            .execute(state.stage, state.turn)
+        with(api) {
+            check(locations.battle.screenCheckRegion.exists(images[Images.BattleScreen], 5.seconds))
+            val hand = battle.clickAttack()
+            tracker.onCardsOpened()
+            session.card().clickCommandCards(hand, usage)
+            tracker.onPlayCards()
+            clearTurnHudSnapshot()
+            0.5.seconds.wait()
+        }
+    }
+
+    @Synchronized
+    fun fixedRepeat() {
+        with(api) {
+            val button = findRepeatButton() ?: error("repeat button missing")
+            button.region.click()
         }
     }
 

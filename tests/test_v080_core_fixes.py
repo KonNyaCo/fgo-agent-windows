@@ -88,6 +88,181 @@ def test_support_index_skills_minimum_and_scaling():
     assert 440 <= cx <= 465 and 115 <= cy <= 125
 
 
+def test_support_index_resolves_simplified_chinese_servant_name(monkeypatch):
+    from fgo_agent import atlas, support_index
+
+    monkeypatch.setattr(atlas, "servants", lambda: [{
+        "name": "Ashiya Douman",
+        "originalName": "蘆屋道満",
+        "className": "alterEgo",
+        "collectionNo": 297,
+    }])
+    assert support_index.resolve_class("芦屋道满") == "extra"
+
+
+def test_support_tab_selection_tolerates_t008_brightness_pulse():
+    from fgo_agent import support_index
+    from fgo_agent.bgo.registry import imread_unicode
+
+    evidence = ROOT / ".tmp" / "qp-single-run-t008-20261231"
+    expected_path = evidence / "screens" / "f0023.jpg"
+    failure_path = evidence / "failure-fixed-daa31f7d17c9.png"
+    caster_path = ROOT / ".tmp" / "qp-single-run-recheck-20261230" / "screens" / "f0020.jpg"
+    route_path = ROOT / ".tmp" / "qp-single-run-20261230" / "route-ref-support.png"
+    if not all(path.is_file() for path in (expected_path, failure_path, caster_path, route_path)):
+        pytest.skip("T-008 evidence is not present in this checkout")
+
+    expected = imread_unicode(expected_path)
+    failure = imread_unicode(failure_path)
+    caster = imread_unicode(caster_path)
+    route = imread_unicode(route_path)
+    assert support_index.selected_tab(expected) == "extra"
+    assert support_index.selected_tab(failure) == "extra"
+    assert support_index.selected_tab(caster) == "caster"
+    assert support_index.selected_tab(route) == "recommend"
+    assert support_index.tab_tile_stable(support_index.tab_tile(expected, "extra"), failure, "extra")
+    assert not support_index.tab_tile_stable(support_index.tab_tile(expected, "extra"), caster, "extra")
+
+
+def test_support_refresh_button_is_learned_and_matched(monkeypatch):
+    import numpy as np
+    from fgo_agent import server, support_index, template_index
+
+    image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    def find_template(kind, name, frame):
+        if name == "support_refresh_button":
+            return {"found": True, "center": [1377, 181], "score": 0.97,
+                    "id": "screen-refresh"}
+        return {"found": True, "center": [1500, 820], "score": 0.96,
+                "id": "screen-confirm"}
+    monkeypatch.setattr(template_index, "find", find_template)
+    hit = support_index.refresh_button_match(image)
+    assert hit["found"] is True and hit["center"] == [1377, 181]
+
+    tapped = []
+    monkeypatch.setattr(server, "bridge", lambda: SimpleNamespace(
+        call=lambda command: {"screen": "support"}))
+    monkeypatch.setattr(server, "device", lambda: SimpleNamespace(
+        screenshot=lambda: image, tap=lambda x, y: tapped.append((x, y))))
+    monkeypatch.setattr(server.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(server, "_view", lambda state=None, acted=True: [
+        json.dumps(state or {}, ensure_ascii=False)])
+
+    result = json.loads(server.refresh_support()[0])
+    assert result["support_refresh"] == "clicked"
+    assert tapped == [(1377, 181), (1500, 820)]
+
+    monkeypatch.setattr(template_index, "find", lambda kind, name, frame: {"found": False})
+    result = json.loads(server.refresh_support()[0])
+    assert result["support_refresh"] == "learning_required"
+    assert result["refresh_button"]["template_name"] == "support_refresh_button"
+    assert result["refresh_button"]["reference_center"] == [1390, 180]
+
+    def refresh_only(kind, name, frame):
+        if name == "support_refresh_button":
+            return {"found": True, "center": [1377, 181], "score": 0.97,
+                    "id": "screen-refresh"}
+        return {"found": False}
+    monkeypatch.setattr(template_index, "find", refresh_only)
+    result = json.loads(server.refresh_support()[0])
+    assert result["support_refresh"] == "confirmation_learning_required"
+    assert result["confirm_button"]["template_name"] == "support_refresh_confirm_yes"
+    server.reset_battle_context(reset_bridge=False)
+
+
+def test_record_support_refresh_button_saves_screen_template(monkeypatch):
+    import numpy as np
+    from fgo_agent import server, template_index
+
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    captured = {}
+
+    def fake_record(kind, name, frame, x, y, w, h, **kwargs):
+        captured.update(kind=kind, name=name, frame=frame, box=(x, y, w, h), kwargs=kwargs)
+        return {"id": "screen-refresh", "kind": kind, "name": name}
+
+    monkeypatch.setattr(server, "device", lambda: SimpleNamespace(screenshot=lambda: image))
+    monkeypatch.setattr(template_index, "record", fake_record)
+    result = json.loads(server.record_support_refresh_button(10, 20, 40, 30))
+    assert result["ok"] is True
+    assert captured["kind"] == "screen"
+    assert captured["name"] == "support_refresh_button"
+    assert captured["box"] == (10, 20, 40, 30)
+    assert captured["kwargs"]["tags"] == ["support", "refresh"]
+
+
+def test_select_support_refreshes_before_scanning_new_list(monkeypatch):
+    import numpy as np
+    from fgo_agent import server, support_index
+
+    image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    entry = {"id": "support-row", "servant": "Caster", "ce": "", "level": 100,
+             "skills": [10, 10, 10], "np_level": 2, "friend": "friend"}
+    state = {"refreshed": False}
+    selected = {"class": "recommend"}
+    taps = []
+
+    monkeypatch.setattr(server, "bridge", lambda: SimpleNamespace(
+        call=lambda command: {"screen": "support"}))
+    monkeypatch.setattr(server, "device", lambda: SimpleNamespace(
+        screenshot=lambda: image, tap=lambda x, y: taps.append((x, y)),
+        swipe=lambda *args: None))
+    monkeypatch.setattr(server.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(server, "_view", lambda state=None, acted=True: [
+        json.dumps(state or {}, ensure_ascii=False)])
+    monkeypatch.setattr(support_index, "resolve_class", lambda servant: "caster")
+    monkeypatch.setattr(support_index, "tab_tile_selected",
+                        lambda frame, cls: selected["class"] == cls)
+    monkeypatch.setattr(support_index, "candidates",
+                        lambda *args: [entry] if state["refreshed"] else [])
+    monkeypatch.setattr(support_index, "refresh_button_match", lambda frame: {
+        "found": True, "center": [1391, 181], "score": 0.95, "id": "refresh"})
+    monkeypatch.setattr(support_index, "refresh_confirm_match", lambda frame: {
+        "found": True, "center": [1500, 820], "score": 0.94, "id": "confirm"})
+    monkeypatch.setattr(support_index, "match", lambda row, frame: {
+        "found": True, "center": [500, 500], "score": 0.93})
+    monkeypatch.setattr(support_index, "note_hit", lambda item_id: None)
+
+    original_tap = server.device().tap
+    def tap_and_update(x, y):
+        taps.append((x, y))
+        if (x, y) == support_index.tab_center("caster", 1920, 1080):
+            selected["class"] = "caster"
+        if (x, y) == (1391, 181):
+            state["refreshed"] = True
+    monkeypatch.setattr(server, "device", lambda: SimpleNamespace(
+        screenshot=lambda: image, tap=tap_and_update, swipe=lambda *args: None))
+
+    result = json.loads(server.select_support("Caster", max_scrolls=0, refresh_rounds=1)[0])
+    assert result["support_selected"]["servant"] == "Caster"
+    assert taps[0] == support_index.tab_center("caster", 1920, 1080)
+    assert taps.count((1391, 181)) == 1
+    assert taps.index((1391, 181)) < taps.index((1500, 820))
+    assert (500, 500) in taps
+
+
+def test_select_support_stops_on_pending_refresh_confirmation(monkeypatch):
+    import numpy as np
+    from fgo_agent import server, support_index
+
+    image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    taps = []
+    monkeypatch.setattr(server, "bridge", lambda: SimpleNamespace(
+        call=lambda command: {"screen": "support"}))
+    monkeypatch.setattr(server, "device", lambda: SimpleNamespace(
+        screenshot=lambda: image, tap=lambda x, y: taps.append((x, y))))
+    monkeypatch.setattr(server, "_view", lambda state=None, acted=True: [
+        json.dumps(state or {}, ensure_ascii=False)])
+    monkeypatch.setattr(support_index, "refresh_confirm_match", lambda frame: {
+        "found": False, "learning_required": True,
+        "template_name": "support_refresh_confirm_yes"})
+    server._support_refresh_confirmation_pending = True
+    result = json.loads(server.select_support("Caster")[0])
+    assert result["support_refresh"] == "confirmation_learning_required"
+    assert taps == []
+    server.reset_battle_context(reset_bridge=False)
+
+
 def test_enemy_index_upward_hp_cap_and_optimize_update(tmp_path, monkeypatch):
     from fgo_agent import enemy_index, index_audit
 
@@ -144,6 +319,365 @@ def test_enemy_index_upward_hp_cap_and_optimize_update(tmp_path, monkeypatch):
     assert cand["id"] in opt["superseded"]
 
 
+def test_enemy_index_p3_ranking_support_filter_and_recommendation(tmp_path, monkeypatch):
+    from fgo_agent import enemy_index, index_audit, server
+
+    idx_dir = tmp_path / "index"
+    monkeypatch.setattr(enemy_index, "INDEX_DIR", idx_dir)
+    monkeypatch.setattr(enemy_index, "FILE", idx_dir / "enemy_scripts.json")
+    monkeypatch.setattr(index_audit, "INDEX_DIR", idx_dir)
+    monkeypatch.setattr(index_audit, "FILE", idx_dir / "audit.jsonl")
+
+    def add(name, shape, hp, command, support):
+        return enemy_index.save_script(
+            name=name, shape=shape, hp_per_wave=hp, party=["Caster"], ces=[],
+            skill_command=command, support_criteria=support,
+        )["id"]
+
+    exact = add("exact verified", "3-3-3", [100, 100, 100], "a", "Castoria")
+    exact_candidate = add("exact candidate", "3-3-3", [100, 100, 100], "b", "Castoria")
+    lower_hp = add("slightly lower HP", "3-3-3", [98, 98, 98], "c", "Castoria")
+    wildcard = add("wildcard verified", "*", [100, 100, 100], "d", "Castoria")
+    merlin = add("merlin candidate", "3-3-3", [100, 100, 100], "e", "Merlin")
+
+    doc = enemy_index._load()
+    tiers = {exact: ("verified", 2, 0), exact_candidate: ("candidate", 8, 2),
+             lower_hp: ("verified", 10, 0), wildcard: ("verified", 10, 0),
+             merlin: ("candidate", 1, 1)}
+    for row in doc["scripts"]:
+        tier, success, fail = tiers[row["id"]]
+        row["tier"] = tier
+        row["active"] = True
+        row["success"], row["fail"] = success, fail
+        row["stats"].update(
+            runs=success + fail, success=success, fail=fail,
+            recent=([1] * success + [0] * fail)[-10:],
+            ewma=round(success / max(1, success + fail), 4),
+        )
+    enemy_index._save(doc)
+
+    args = dict(shape="3-3-3", hp_per_wave=[100, 100, 100], include_candidates=True)
+    rows = enemy_index.lookup(**args)
+    assert rows[0]["id"] == exact
+    assert rows[0]["rank"] == 1
+    assert rows[0]["ranking"]["shape_exact"] and rows[0]["ranking"]["hp_fit"] == 1.0
+    assert "tier=verified" in rows[0]["why_selected"]
+    assert exact_candidate in [row["id"] for row in rows]
+    assert all(row["tier"] == "verified" for row in enemy_index.lookup(
+        "3-3-3", [100, 100, 100], include_candidates=False
+    ))
+
+    filtered = enemy_index.lookup(**args, support_available="Merlin Lv100")
+    assert [row["id"] for row in filtered] == [merlin]
+
+    payload = json.loads(server.lookup_enemy_scripts(**args))
+    assert payload["recommended"]["id"] == exact
+    assert payload["recommended"]["rank"] == 1
+    assert payload["scripts"][0]["why_selected"] == rows[0]["why_selected"]
+
+
+def test_enemy_index_p2_failure_context_and_budget_abort(tmp_path, monkeypatch):
+    import numpy as np
+    from fgo_agent import enemy_index, index_audit, server
+
+    idx_dir = tmp_path / "index"
+    monkeypatch.setattr(enemy_index, "INDEX_DIR", idx_dir)
+    monkeypatch.setattr(enemy_index, "FILE", idx_dir / "enemy_scripts.json")
+    monkeypatch.setattr(index_audit, "INDEX_DIR", idx_dir)
+    monkeypatch.setattr(index_audit, "FILE", idx_dir / "audit.jsonl")
+
+    row = enemy_index.save_script("P2", "3-3-3", [100, 100, 100], ["Caster"], [], "a")
+    budget = enemy_index.record_result(
+        row["id"], False, actual_turns=5, note="runner budget",
+        failure={"kind": "out_of_budget", "wave": 2, "turn": 3, "step_index": 17,
+                 "screen": "battle", "command": "a", "screenshot": "budget.png"},
+    )
+    assert budget["budget_aborts"] == 1
+    assert budget["success"] == budget["fail"] == 0
+    assert budget["stats"]["runs"] == 0 and budget["stats"]["recent"] == []
+    assert budget["tier"] == "candidate"
+    assert budget["last_failure"]["kind"] == "out_of_budget"
+    assert budget["last_failure"]["step_index"] == 17
+
+    failed = enemy_index.record_result(
+        row["id"], False, actual_turns=6, failure={"kind": "wrong_screen", "wave": 1,
+        "turn": 1, "step_index": 2, "screen": "menu", "command": "a", "screenshot": "wrong.jpg"},
+    )
+    assert failed["budget_aborts"] == 1 and failed["fail"] == 1
+    assert failed["stats"]["runs"] == 1 and failed["stats"]["recent"] == [0]
+    assert failed["last_failure"]["screen"] == "menu"
+
+    assert server._classify_farm_failure({"error": "bridge down"}) == "exception"
+    assert server._classify_farm_failure({"exit": "wrong_screen"}) == "wrong_screen"
+    assert server._classify_farm_failure({"exit": "damage"}) == "damage"
+    assert server._classify_farm_failure({"exit": "precondition"}) == "precondition"
+
+    monkeypatch.setattr(server, "device", lambda: SimpleNamespace(
+        screenshot=lambda: np.zeros((20, 20, 3), dtype=np.uint8)))
+    evidence = server._capture_failure_screenshot(row["id"])
+    assert evidence and Path(evidence).is_file()
+
+
+def test_windows_runner_budget_exhaustion_has_p2_failure_context(monkeypatch):
+    import asyncio
+    from fgo_agent import server, tasks, windows_actions, windows_runner
+
+    class _FakeMCP:
+        async def list_tools(self):
+            return []
+
+        async def call_tool(self, name, args):
+            return SimpleNamespace(
+                content=[SimpleNamespace(model_dump=lambda: {"type": "text", "text": "ok"})],
+                is_error=False,
+            )
+
+    monkeypatch.setattr(server, "mcp", _FakeMCP())
+    monkeypatch.setattr(server, "reset_battle_context", lambda **kwargs: None)
+    monkeypatch.setattr(windows_actions, "start_session", lambda *args: None)
+    monkeypatch.setattr(windows_actions, "append_event", lambda *args: None)
+    monkeypatch.setattr(windows_runner, "_system_prompt", lambda: "system")
+    monkeypatch.setattr(tasks, "prompt", lambda task: "test task")
+    monkeypatch.setattr(
+        windows_runner, "_chat",
+        lambda settings, messages, tools: {"choices": [{"message": {
+            "content": "", "tool_calls": [{"id": "p2", "function": {
+                "name": "look", "arguments": "{}"
+            }}]
+        }}]},
+    )
+
+    task = {"id": "p2-budget", "kind": "custom", "title": "test",
+            "payload": {"text": "test"}, "apples": 0}
+    with pytest.raises(RuntimeError) as caught:
+        asyncio.run(windows_runner._run_task_async(task, {"max_steps": 1}, "p2-session"))
+    error = caught.value
+    assert getattr(error, "failure_kind", None) == "out_of_budget"
+    assert error.failure["kind"] == "out_of_budget"
+    assert error.failure["step_index"] == 1
+    assert "screen" in error.failure and "wave" in error.failure and "turn" in error.failure
+
+
+def test_enemy_index_p4_lifecycle_rules_and_disabled_isolation(tmp_path, monkeypatch):
+    import json
+    from fgo_agent import enemy_index, index_audit
+
+    idx_dir = tmp_path / "index"
+    monkeypatch.setattr(enemy_index, "INDEX_DIR", idx_dir)
+    monkeypatch.setattr(enemy_index, "FILE", idx_dir / "enemy_scripts.json")
+    monkeypatch.setattr(index_audit, "INDEX_DIR", idx_dir)
+    monkeypatch.setattr(index_audit, "FILE", idx_dir / "audit.jsonl")
+
+    promoted = enemy_index.save_script("promoted", "p-1", [100], ["A"], [], "a1")
+    first = enemy_index.record_result(promoted["id"], True)
+    assert first["tier"] == "candidate" and first["stats"]["success_streak"] == 1
+    second = enemy_index.record_result(promoted["id"], True)
+    assert second["tier"] == "verified" and second["stats"]["success_streak"] == 2
+    trial = enemy_index.save_script("trial", "p-1", [100], ["A2"], [], "a2")
+    assert [row["id"] for row in enemy_index.lookup("p-1", [100])] == [promoted["id"]]
+    assert trial["id"] in [row["id"] for row in enemy_index.lookup(
+        "p-1", [100], include_candidates=True
+    )]
+
+    probation_only = enemy_index.save_script("probation-only", "p-5", [100], ["E"], [], "e1")
+    enemy_index.record_result(probation_only["id"], False, failure={"kind": "damage"})
+    enemy_index.record_result(probation_only["id"], False, failure={"kind": "damage"})
+    assert [row["tier"] for row in enemy_index.lookup("p-5", [100])] == ["probation"]
+
+    demoted = enemy_index.save_script("demoted", "p-2", [100], ["B"], [], "b1")
+    enemy_index.record_result(demoted["id"], False, failure={"kind": "damage"})
+    probation = enemy_index.record_result(demoted["id"], False, failure={"kind": "damage"})
+    assert probation["tier"] == "probation" and probation["stats"]["fail_streak"] == 2
+    disabled = enemy_index.record_result(demoted["id"], False, failure={"kind": "damage"})
+    assert disabled["tier"] == "disabled" and disabled["active"] is False
+    still_disabled = enemy_index.record_result(demoted["id"], True)
+    assert still_disabled["tier"] == "disabled" and still_disabled["active"] is False
+
+    budget = enemy_index.save_script("budget", "p-3", [100], ["C"], [], "c1")
+    before = enemy_index.get(budget["id"])
+    after = enemy_index.record_result(
+        budget["id"], False, failure={"kind": "out_of_budget", "step_index": 4}
+    )
+    assert after["tier"] == before["tier"]
+    assert after["success"] == before["success"] and after["fail"] == before["fail"]
+    assert after["stats"]["success_streak"] == before["stats"]["success_streak"]
+    assert after["stats"]["fail_streak"] == before["stats"]["fail_streak"]
+    assert after["budget_aborts"] == 1
+
+    (idx_dir / "enemy_script_rules.json").write_text(json.dumps({
+        "promote_streak": 3, "promote_min_runs": 3, "promote_min_success_rate": 0.9,
+        "probation_fail_streak": 2, "disable_fail_streak": 3,
+    }), encoding="utf8")
+    configured = enemy_index.save_script("configured", "p-4", [100], ["D"], [], "d1")
+    enemy_index.record_result(configured["id"], True)
+    enemy_index.record_result(configured["id"], True)
+    assert enemy_index.get(configured["id"])["tier"] == "candidate"
+    assert enemy_index.record_result(configured["id"], True)["tier"] == "verified"
+
+
+def test_script_recommend_api_forwards_p3_support_filter(monkeypatch):
+    import asyncio
+    from fgo_agent import api, script_selector
+
+    captured = {}
+
+    def fake_select(**kwargs):
+        captured.update(kwargs)
+        return {"ok": True, "recommended": None}
+
+    monkeypatch.setattr(script_selector, "select_quest_script", fake_select)
+    request = SimpleNamespace(query_params={
+        "shape": "3-3-3", "hp_per_wave": "100,200,300",
+        "support_available": "Castoria Lv100", "include_candidates": "true",
+    })
+    response = asyncio.run(api.script_recommend_api(request))
+    assert response.status_code == 200
+    assert captured == {
+        "quest_id": None, "quest_name": None, "shape": "3-3-3",
+        "hp_per_wave": [100, 200, 300], "support_available": "Castoria Lv100",
+        "include_candidates": True,
+    }
+
+
+def test_p5_ttl_stale_reads_and_runtime_override(monkeypatch):
+    from fgo_agent import index_health
+
+    last = index_health.parse_time("2026-01-01T00:00:00+0000")
+    now = index_health.parse_time("2026-01-03T00:00:00+0000")
+    monkeypatch.setenv("FGO_INDEX_TTL_DAYS", "1")
+    stale = index_health.evaluate({"id": "ttl", "last_verified_at": "2026-01-01T00:00:00+0000"},
+                                  now=now)
+    assert stale["stale"] is True
+    assert "TTL(1d)" in stale["invalidated_reason"]
+    assert stale["valid_until"]
+
+    monkeypatch.setenv("FGO_INDEX_TTL_DAYS", "30")
+    fresh = index_health.evaluate({"id": "ttl", "last_verified_at": "2026-01-01T00:00:00+0000"},
+                                  now=now)
+    assert fresh["stale"] is False
+    assert last is not None
+
+
+def test_p5_event_chapter_and_enemy_stale_recovery(tmp_path, monkeypatch):
+    from fgo_agent import enemy_index, index_audit, index_store, knowledge_index
+
+    idx = tmp_path / "index"
+    monkeypatch.setattr(index_store, "INDEX_DIR", idx)
+    monkeypatch.setattr(index_store, "EVENTS_FILE", idx / "events.json")
+    monkeypatch.setattr(index_store, "EVENT_IMAGE_DIR", idx / "events")
+    monkeypatch.setattr(knowledge_index, "INDEX_DIR", idx)
+    monkeypatch.setattr(knowledge_index, "CHAPTERS_FILE", idx / "chapters.json")
+    monkeypatch.setattr(knowledge_index, "FLOWS_FILE", idx / "flows.json")
+    monkeypatch.setattr(enemy_index, "INDEX_DIR", idx)
+    monkeypatch.setattr(enemy_index, "FILE", idx / "enemy_scripts.json")
+    monkeypatch.setattr(index_audit, "INDEX_DIR", idx)
+    monkeypatch.setattr(index_audit, "FILE", idx / "audit.jsonl")
+
+    event = index_store.upsert_event("P5 Event", valid_until="2000-01-01")
+    assert index_store.list_events() == []
+    expired_events = index_store.list_events(include_stale=True)
+    assert expired_events and expired_events[0]["stale"] is True
+    assert "valid_until expired" in expired_events[0]["invalidated_reason"]
+    refreshed = index_store.upsert_event("P5 Event", valid_until="2999-01-01")
+    assert refreshed["last_verified_at"]
+    assert index_store.list_events()[0]["stale"] is False
+    index_store.upsert_event("P5 Event", valid_until="2000-01-01")
+    assert index_store.list_events() == []
+    index_store.upsert_event("P5 Event")
+    assert index_store.list_events()[0]["stale"] is False
+
+    chapter = knowledge_index.upsert_chapter("P5 Chapter")
+    chapter_doc = json.loads((idx / "chapters.json").read_text(encoding="utf-8"))
+    chapter_doc["chapters"][0]["last_verified_at"] = "2000-01-01T00:00:00+0000"
+    (idx / "chapters.json").write_text(json.dumps(chapter_doc), encoding="utf-8")
+    assert knowledge_index.list_chapters() == []
+    stale_chapters = knowledge_index.list_chapters(include_stale=True)
+    assert stale_chapters[0]["stale"] is True
+    assert "TTL" in stale_chapters[0]["invalidated_reason"]
+    knowledge_index.upsert_chapter("P5 Chapter")
+    assert knowledge_index.list_chapters()
+
+    script = enemy_index.save_script("P5 Enemy", "3-3-3", [100, 100, 100], ["A"], [], "a")
+    enemy_doc = enemy_index._load()
+    enemy_doc["scripts"][0]["last_verified_at"] = "2000-01-01T00:00:00+0000"
+    enemy_index._save(enemy_doc)
+    assert enemy_index.lookup("3-3-3", [100, 100, 100], include_candidates=True) == []
+    stale_scripts = enemy_index.lookup("3-3-3", [100, 100, 100],
+                                       include_candidates=True, include_stale=True)
+    assert stale_scripts[0]["stale"] is True
+    recovered = enemy_index.record_result(script["id"], True, actual_turns=1)
+    assert recovered["stale"] is False
+    assert enemy_index.lookup("3-3-3", [100, 100, 100], include_candidates=True)
+
+
+def test_p5_flow_digest_backfill_stale_and_successful_refresh(tmp_path, monkeypatch):
+    from fgo_agent import index_health, knowledge_index
+
+    idx = tmp_path / "index"
+    monkeypatch.setattr(knowledge_index, "INDEX_DIR", idx)
+    monkeypatch.setattr(knowledge_index, "FLOWS_FILE", idx / "flows.json")
+    digest = {"value": "old"}
+    monkeypatch.setattr(index_health, "atlas_quest_digest", lambda quest_id: digest["value"])
+
+    first = knowledge_index.record_flow("p5-quest", party=["A"], skill_command="a",
+                                        turns=2, steps=2)
+    assert first["active"]["atlas_digest"] == "old"
+    rows = knowledge_index.list_flows("p5-quest")
+    assert rows and rows[0]["active"]["stale"] is False
+
+    digest["value"] = "new"
+    assert knowledge_index.list_flows("p5-quest") == []
+    stale = knowledge_index.list_flows("p5-quest", include_stale=True)
+    assert stale[0]["active"]["stale"] is True
+    assert "Atlas quest data changed" in stale[0]["active"]["invalidated_reason"]
+
+    # A successful verification refreshes the retained active flow even when
+    # the newly recorded run is not better than the existing best.
+    refreshed = knowledge_index.record_flow("p5-quest", party=["A"], skill_command="a",
+                                            turns=2, steps=2)
+    assert refreshed["active"]["atlas_digest"] == "new"
+    assert knowledge_index.list_flows("p5-quest")[0]["active"]["stale"] is False
+
+    # Simulate a pre-P5 row and verify the first read backfills both fields.
+    old_doc = {"version": 1, "flows": [{"quest_id": "legacy", "active": {
+        "party": ["B"], "skill_command": "b", "updated": "2026-01-01T00:00:00+0000"
+    }, "history": []}]}
+    (idx / "flows.json").write_text(json.dumps(old_doc), encoding="utf-8")
+    backfilled = knowledge_index.list_flows("legacy", check_atlas=False, include_stale=True)
+    active = backfilled[0]["active"]
+    from fgo_agent import index_health
+    assert index_health.parse_time(active["last_verified_at"]) == index_health.parse_time(
+        "2026-01-01T00:00:00+0000")
+    saved = json.loads((idx / "flows.json").read_text(encoding="utf-8"))
+    assert index_health.parse_time(saved["flows"][0]["active"]["last_verified_at"]) == index_health.parse_time(
+        "2026-01-01T00:00:00+0000")
+    assert saved["flows"][0]["active"]["atlas_digest"] == "new"
+
+
+def test_p5_note_recheck_metadata_keeps_body(tmp_path, monkeypatch):
+    from fgo_agent import memory
+
+    notes = tmp_path / "notes"
+    monkeypatch.setattr(memory, "NOTES", notes)
+    monkeypatch.setattr(memory, "NOTE_META", notes / "_meta.json")
+    monkeypatch.setenv("FGO_INDEX_TTL_DAYS", "1")
+    topic = "p5-unlock"
+    body = "Unlock condition: " + memory._RECHECK_WORDS[0] + "\n"
+    memory.write_note(topic, body, replace=True)
+    path = notes / "p5-unlock.md"
+    meta = {"p5-unlock": {"last_verified_at": "2000-01-01T00:00:00+0000"}}
+    (notes / "_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    rendered = memory.read_notes(topic)
+    assert "needs_recheck" in rendered
+    assert path.read_text(encoding="utf-8") == body
+    marked = memory.mark_note_needs_recheck(topic, "changed unlock")
+    assert marked["needs_recheck"] is True
+    verified = memory.mark_note_verified(topic)
+    assert verified["needs_recheck"] is False
+    assert path.read_text(encoding="utf-8") == body
+
+
 def test_script_trace_compiles_np_plus_filler_cards():
     from fgo_agent import script_trace
 
@@ -196,6 +730,8 @@ def test_strategy_index_and_script_selector_priority(tmp_path, monkeypatch):
     assert res1["mode"] == "ai_reasoning_with_guide"
     assert res1["can_run_full_script"] is False
 
+    # Positive case needs actual, unambiguous ownership. An empty Box now fails closed.
+    memory.ROSTER.write_text(json.dumps({"284": {"name": "Altria Caster"}, "268": {"name": "Space Ishtar"}}))
     # 2. Once a verified flow is recorded -> full_script takes priority!
     knowledge_index.record_flow(
         940001,
@@ -239,6 +775,8 @@ def test_upgrade_planner_prefers_saved_script(tmp_path, monkeypatch):
     monkeypatch.setattr(memory, "ROSTER", tmp_path / "roster.json")
     monkeypatch.setattr(upgrade_planner, "_resolve_atlas_quest", lambda hint: None)
 
+    memory.ROSTER.write_text(json.dumps({"16": {"name": "Arash"}, "284": {"name": "Castoria"}}))
+    monkeypatch.setattr(support_index, "list_entries", lambda: [{"id": "caster", "servant": "Castoria"}])
     plan = upgrade_planner.plan_upgrade_farming(materials={"凶骨": 45})
     assert plan["ok"] is True
     assert plan["recommended_runs"][0]["quest_id"] == 10001

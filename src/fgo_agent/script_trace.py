@@ -25,7 +25,7 @@ def new_trace(*, start_step: int, clear_epoch: int, task_title: str = "") -> dic
         "saw_withdraw": False,
         "context": {
             "task_title": task_title or "", "shape": None, "hp_per_wave": None,
-            "party": [], "ces": [], "support": "", "mystic_code": "",
+            "party": [], "party_source": "unknown", "ces": [], "support": "", "mystic_code": "",
             "quest_id": None, "name_hint": "", "reference_script_id": None,
         },
     }
@@ -61,25 +61,17 @@ def parse_scout_text(text: str) -> dict | None:
 
 def _update_context(trace: dict, tool: str, args: dict, result_state, text: str) -> None:
     ctx = trace["context"]
-    if tool == "lookup_enemy_scripts":
-        if args.get("shape"):
-            ctx["shape"] = str(args.get("shape"))
-        if args.get("hp_per_wave"):
-            ctx["hp_per_wave"] = [int(x) for x in args.get("hp_per_wave") or []]
+    # Recommendations describe possible teams. Only a registration describes
+    # the slots actually used in the manual run, including a duplicate support.
+    if tool in ("lookup_enemy_scripts", "select_quest_script"):
+        # Search constraints are hypotheses, not facts observed in this fight.
+        ctx["search_hint"] = {k: args[k] for k in ("quest_id", "shape", "hp_per_wave") if args.get(k)}
+        if args.get("quest_name"):
+            ctx["name_hint"] = args["quest_name"]
         if isinstance(result_state, dict):
-            ctx["lookup_count"] = result_state.get("count")
             rows = result_state.get("scripts") or []
-            if rows:
-                row = rows[0]
-                ctx["reference_script_id"] = row.get("id")
-                ctx["name_hint"] = stage = row.get("name") or ""
-                for k_src, k_dst in (("party", "party"), ("ces", "ces"),
-                                     ("mystic_code", "mystic_code"),
-                                     ("support_criteria", "support")):
-                    if not ctx.get(k_dst) and row.get(k_src):
-                        ctx[k_dst] = row.get(k_src)
-                if not ctx.get("hp_per_wave") and row.get("hp_per_wave"):
-                    ctx["hp_per_wave"] = row.get("hp_per_wave")
+            ctx["lookup_count"] = result_state.get("count")
+            ctx["reference_script_id"] = (rows[0].get("id") if rows else result_state.get("script_id"))
     elif tool == "scout_quest":
         if args.get("quest_id") is not None:
             ctx["quest_id"] = args.get("quest_id")
@@ -89,67 +81,20 @@ def _update_context(trace: dict, tool: str, args: dict, result_state, text: str)
             ctx["hp_per_wave"] = parsed["hp_per_wave"]
     elif tool == "prepare_battle":
         if args.get("quest_id") is not None:
-            ctx["quest_id"] = args.get("quest_id")
-        for key in ("party", "ces"):
-            if args.get(key):
-                ctx[key] = list(args.get(key) or [])
-        if args.get("mystic_code"):
-            ctx["mystic_code"] = args.get("mystic_code")
-    elif tool == "record_flow_index":
-        if args.get("quest_id") is not None:
-            ctx["quest_id"] = args.get("quest_id")
-        for key in ("party", "ces"):
-            if args.get(key):
-                ctx[key] = list(args.get(key) or [])
-        if args.get("mystic_code"):
-            ctx["mystic_code"] = args.get("mystic_code")
-        if args.get("support"):
-            ctx["support"] = args.get("support")
-    elif tool == "save_enemy_script":
-        if args.get("name"):
-            ctx["name_hint"] = args.get("name")
-        if args.get("shape"):
-            ctx["shape"] = args.get("shape")
-        if args.get("hp_per_wave"):
-            ctx["hp_per_wave"] = args.get("hp_per_wave")
-        for k_src, k_dst in (("party", "party"), ("ces", "ces"),
-                             ("mystic_code", "mystic_code"),
-                             ("support_criteria", "support")):
-            if args.get(k_src):
-                ctx[k_dst] = args.get(k_src)
+            ctx["quest_id"] = args["quest_id"]
+    elif tool == "register_party" and isinstance(result_state, dict) and result_state.get("ok"):
+        ctx["party"] = list(result_state.get("party") or args.get("party") or [])[:6]
+        ctx["party_source"] = "register_party" if any(ctx["party"]) else "unknown"
+        ctx["ces"] = list(args.get("ces") or [])
+        ctx["mystic_code"] = str(args.get("mystic_code") or "")
+        if args.get("quest_name"):
+            ctx["name_hint"] = args["quest_name"]
     elif tool == "select_support":
         if isinstance(result_state, dict) and isinstance(result_state.get("support_selected"), dict):
             sel = result_state["support_selected"]
-            if sel.get("servant") and not ctx.get("support"):
+            if sel.get("servant"):
                 ce = f" + {sel['ce']}" if sel.get("ce") else ""
                 ctx["support"] = f"{sel['servant']}{ce}"
-    elif tool == "select_quest_script":
-        if isinstance(result_state, dict):
-            if result_state.get("quest_id") and not ctx.get("quest_id"):
-                ctx["quest_id"] = result_state.get("quest_id")
-            if result_state.get("party") and not ctx.get("party"):
-                ctx["party"] = list(result_state.get("party") or [])
-            if result_state.get("ces") and not ctx.get("ces"):
-                ctx["ces"] = list(result_state.get("ces") or [])
-            if result_state.get("support") and not ctx.get("support"):
-                ctx["support"] = str(result_state.get("support") or "")
-            if result_state.get("mystic_code") and not ctx.get("mystic_code"):
-                ctx["mystic_code"] = str(result_state.get("mystic_code") or "")
-    elif tool == "bond_fill":
-        m_party = re.search(r"(?m)^party\s*=\s*(\[[^\n]+\])", str(text or ""))
-        m_ces = re.search(r"(?m)^ces\s*=\s*(\[[^\n]+\])", str(text or ""))
-        if m_party:
-            try:
-                import json as _json
-                ctx["party"] = [x for x in _json.loads(m_party.group(1)) if x]
-            except Exception:
-                pass
-        if m_ces:
-            try:
-                import json as _json
-                ctx["ces"] = _json.loads(m_ces.group(1))
-            except Exception:
-                pass
 
 
 def observe(trace: dict | None, *, step: int, tool: str, args: dict,
@@ -365,10 +310,15 @@ def extract_candidate(trace: dict) -> dict:
         shape = "*"
         warnings.append("缺少 shape，candidate 以 * 保存")
     hp = [int(x) for x in (ctx.get("hp_per_wave") or [])]
+    waves = max((int(t.get("wave") or 0) for t in turns), default=0)
+    if shape != "*" and (len(shape.split("-")) != waves or (hp and len(hp) != waves)):
+        shape, hp = "*", []
+        warnings.append("侦察波次与实际回合不一致，忽略敌方特征")
     if not hp:
         warnings.append("缺少 hp_per_wave")
-    if not ctx.get("party"):
-        warnings.append("缺少队伍 party")
+    if ctx.get("party_source") != "register_party" or not any(ctx.get("party") or []):
+        ctx.update(party=[], party_source="unknown", ces=[], mystic_code="")
+        warnings.append("未登记实际队伍，party unknown；候选停用，仅供复盘")
     if not farm_command:
         warnings.append(farm_reason or "非 farm_command，保存 turn_script")
     name = str(ctx.get("name_hint") or ctx.get("task_title") or "自动提炼战斗")
@@ -386,12 +336,12 @@ def extract_candidate(trace: dict) -> dict:
         "candidate_kind": kind, "turn_script": turns,
         "predicted_turns": len(turns),
         "notes": "自动从手动通关轨迹提炼；candidate 尚未用新执行器验证。",
-        "extraction": {"warnings": warnings, "source_steps": steps,
+        "extraction": {"party_source": ctx["party_source"], "warnings": warnings, "source_steps": steps,
                        "step_count": len(steps), "clears_before": trace.get("clears_before"),
                        "start_step": trace.get("start_step"),
                        "saw_withdraw": bool(trace.get("saw_withdraw")),
                        "quest_id": ctx.get("quest_id"),
-                       "reference_script_id": ctx.get("reference_script_id")},
+                       "search_hint": ctx.get("search_hint"), "reference_script_id": ctx.get("reference_script_id")},
     }
 
 
@@ -407,6 +357,6 @@ def persist_candidate(trace: dict) -> dict:
         auto_extracted=True, extraction=fields["extraction"],
     )
     return {"id": saved.get("id"), "name": saved.get("name"),
-            "tier": saved.get("tier"), "candidate_kind": fields["candidate_kind"],
+            "tier": saved.get("tier"), "active": saved.get("active"), "candidate_kind": fields["candidate_kind"],
             "warnings": fields["extraction"]["warnings"],
             "turn_count": len(fields["turn_script"]), "skill_command": fields["skill_command"]}

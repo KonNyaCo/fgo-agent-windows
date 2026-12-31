@@ -131,6 +131,7 @@ class PreferencesModule {
 interface ScriptComponent {
     fun api(): IFgoAutomataApi
     fun battle(): Battle
+    fun card(): io.github.fate_grand_automata.scripts.modules.Card
     fun caster(): Caster
     fun servantTracker(): ServantTracker
     fun stageTracker(): StageTracker

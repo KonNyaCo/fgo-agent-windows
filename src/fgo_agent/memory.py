@@ -47,10 +47,11 @@ def _note_ttl_check(topic: str) -> dict:
     if not any(word in text for word in _RECHECK_WORDS):
         return entry
     last_ts = index_health.parse_time(entry.get("last_verified_at")) or path.stat().st_mtime
-    if time.time() > last_ts + index_health.TTL_DAYS * 86400:
+    ttl_days = index_health.configured_ttl_days()
+    if time.time() > last_ts + ttl_days * 86400:
         entry = {**entry, "needs_recheck": True, "marked_at": index_health.now_iso(),
                  "invalidated_reason": (f"unlock-condition note: last_verified_at + TTL"
-                                        f"({index_health.TTL_DAYS:g}d) expired")}
+                                        f"({ttl_days:g}d) expired")}
         meta[path.stem] = entry
         _save_note_meta(meta)
     return entry

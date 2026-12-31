@@ -1,0 +1,22 @@
+{
+  "id": "minimal-one-shot-ap-cost",
+  "kind": "custom",
+  "title": "一次性素材本单场任务（脱敏样例）",
+  "payload": {
+    "text": "【一次性任务】请正常推进并通关这个素材本。推荐等级80、消耗AP20。仅此一次，只能实际入场1次；成功到达结果结算后立即停止，不得连续出击、不得补AP；失败或异常立即停止报告。"
+  },
+  "apples": 0,
+  "status": "blocked",
+  "run_ledger": {
+    "total_clears": 1,
+    "story_clears": 0,
+    "side_clears": 1,
+    "unclassified_clears": 0,
+    "total_retreats": 0,
+    "apples_used": 0,
+    "goal_contract": {
+      "spend_ap_until_empty": true
+    }
+  },
+  "report": "本次仅入场1次，已通关1场并停在结算画面；当前 AP 136/142，未使用令咒、灵脉石或苹果。遵守仅此一次的约束，不再继续出击。"
+}

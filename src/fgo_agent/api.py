@@ -128,11 +128,119 @@ async def accounts_switch(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "switching": True, "account": account.get("id")})
 
 
+def _json_from_model(text: str) -> dict:
+    import re
+    raw = str(text or "").strip()
+    fence = chr(96) * 3
+    raw = re.sub(r"^" + fence + r"(?:json)?\s*|\s*" + fence + r"$", "", raw, flags=re.I)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", raw, flags=re.S)
+        if not match:
+            raise ValueError("模型没有返回 JSON")
+        data = json.loads(match.group(0))
+    if not isinstance(data, dict):
+        raise ValueError("模型返回格式不是对象")
+    return data
+
+
+def _fixed_index_assist(body: dict) -> dict:
+    """Ask a vision model for a coordinate suggestion only. It cannot tap or save a route."""
+    from . import attempts, fixed_routes, llm_settings, windows_runner
+    import base64
+    import cv2
+    import uuid
+
+    kind = str(body.get("kind") or "").strip()
+    if kind not in fixed_routes.KINDS:
+        raise ValueError("无效的索引步骤")
+    frame = fixed_routes.get_snapshot(str(body.get("key") or ""))
+    ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok:
+        raise ValueError("截图编码失败")
+    h, w = frame.shape[:2]
+    names = {"quest": "关卡列表中的目标关卡行", "confirm": "关卡确认页的开始按钮",
+             "support": "助战列表中符合方案的助战整行", "switch": "编成页中要选择的预设队伍入口",
+             "party": "已核对编成页中的出击按钮"}
+    prompt = f"""你是 FGO 本地索引助手。只做截图标注，不操作设备。
+当前截图分辨率为 {w}x{h}。要标注的目标是：{names[kind]}。
+请找出一个人可以点击的中心坐标。助战必须标注整行中部，不能只标头像。
+不要猜测屏幕外内容。若看不清或有多个同样目标，confidence 必须低于 0.70。
+只返回 JSON，不要 Markdown：
+{{"x":整数,"y":整数,"confidence":0到1,"label":"看到的文字","quest_id":"明确看见的ID或空字符串","phase":整数或null,"waves":整数或null,"reason":"一句中文说明"}}"""
+    settings = llm_settings.load_settings()
+    if settings.get("planner_model"):
+        settings = dict(settings, model=settings["planner_model"])
+    session = "index-" + uuid.uuid4().hex[:12]
+    with attempts.Attempt("index", session, False) as meter:
+        reply = windows_runner._chat(settings, [
+            {"role": "system", "content": "你只能返回符合要求的 JSON。"},
+            {"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {
+                    "url": "data:image/jpeg;base64," + base64.b64encode(encoded.tobytes()).decode("ascii")}},
+            ]},
+        ], tools=[])
+    choices = reply.get("choices") or []
+    if not choices:
+        raise ValueError("模型没有返回 choices")
+    result = _json_from_model(windows_runner._assistant_text(choices[0].get("message") or {}))
+    try:
+        x, y = int(result["x"]), int(result["y"])
+        confidence = float(result.get("confidence", 0))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("模型坐标格式不正确") from exc
+    if not (0 <= x < w and 0 <= y < h):
+        raise ValueError("模型坐标超出截图")
+    usage = reply.get("usage") if isinstance(reply.get("usage"), dict) else {}
+    result.update(x=x, y=y, confidence=round(max(0.0, min(1.0, confidence)), 3),
+                  kind=kind, width=w, height=h, usable=confidence >= 0.70,
+                  usage_tokens=usage.get("total_tokens"), model_requests=meter.calls)
+    return result
+
+
+async def fixed_routes_api(request: Request) -> JSONResponse:
+    """Only read from the device while registering a route. No arbitrary client file paths."""
+    from . import fixed_routes
+    if request.method == "POST":
+        if denied := _guard_mutation(request, require_json=True):
+            return denied
+        if busy := _busy():
+            return JSONResponse({"error": busy}, status_code=409)
+    try:
+        if request.method == "GET":
+            plans = await asyncio.to_thread(fixed_routes.plans)
+            routes = [dict(id=r["id"], label=r["label"], quest_id=r["quest_id"], phase=r["phase"],
+                           validated=fixed_routes.validated(r)) for r in fixed_routes.routes()]
+            return JSONResponse({"plans": plans, "routes": routes})
+        body = await request.json()
+        if body.get("action") == "assist":
+            result = await asyncio.to_thread(_fixed_index_assist, body)
+            return JSONResponse(result)
+        if body.get("action") == "snapshot":
+            import base64
+            from .device import encode_jpeg
+            frame = await asyncio.to_thread(lambda: _input_device().screenshot())
+            key = fixed_routes.snapshot(frame)
+            return JSONResponse({"key": key, "width": frame.shape[1], "height": frame.shape[0],
+                                 "image": base64.b64encode(encode_jpeg(frame, 90)).decode("ascii")},
+                                headers={"Cache-Control": "no-store"})
+        if body.get("action") == "save":
+            result = await asyncio.to_thread(fixed_routes.register, body)
+            return JSONResponse({"id": result["id"]})
+        raise ValueError("未知路线操作")
+    except (KeyError, ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
 async def queue(request: Request) -> JSONResponse:
     if request.method == "POST":
         if denied := _guard_mutation(request, require_json=True):
             return denied
         body = await request.json()
+        if body.get("kind") == "fixed" and os.name != "nt":
+            return JSONResponse({"error": "纯脚本队列需使用 Windows 运行器"}, status_code=400)
         try:
             task = tasks.add(
                 body["kind"],
@@ -158,8 +266,9 @@ async def queue_retry(request: Request) -> JSONResponse:
     """Put a stopped or failed order back in line and start the runner unless something is playing."""
     if denied := _guard_mutation(request):
         return denied
-    tasks.retry(request.path_params["id"])
-    if _busy():
+    task_id = request.path_params["id"]
+    tasks.retry(task_id)
+    if _busy() or not any(t["id"] == task_id and t["kind"] == "fixed" for t in tasks.load()):
         return JSONResponse(tasks.state())
     return await run_queue(request)
 
@@ -195,7 +304,10 @@ async def run_queue(request: Request) -> JSONResponse:
             return JSONResponse({"error": busy}, status_code=409)
         try:
             from .windows_runner import start
-            start()
+            legacy = request.query_params.get("mode") == "legacy"
+            if not any(t["status"] == "queued" and (t["kind"] != "fixed") == legacy for t in tasks.load()):
+                return JSONResponse({"error": "该模式下没有排队任务"}, status_code=400)
+            start(legacy=legacy)
         except Exception as exc:
             return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
         return JSONResponse(tasks.state())
@@ -452,6 +564,7 @@ async def script_recommend_api(request: Request) -> JSONResponse:
         quest_name=q.get("quest_name") or None,
         shape=q.get("shape") or None,
         hp_per_wave=hp,
+        support_available=q.get("support_available") or None,
         include_candidates=(q.get("include_candidates", "").lower() == "true"),
     )
     return JSONResponse(result)
@@ -503,6 +616,7 @@ routes = [
     Route("/api/game/window", game_window, methods=["POST"]),
     Route("/api/control", control, methods=["POST"]),
     Route("/api/board", board_data),
+    Route("/api/fixed", fixed_routes_api, methods=["GET", "POST"]),
     Route("/api/queue", queue, methods=["GET", "POST"]),
     Route("/api/queue/run", run_queue, methods=["POST"]),
     Route("/api/queue/stop", stop_queue, methods=["POST"]),

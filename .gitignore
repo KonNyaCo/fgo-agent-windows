@@ -21,3 +21,4 @@ data/index/*
 
 .atlas-cache/
 pytest-of-*/
+tests/fixtures/screens/

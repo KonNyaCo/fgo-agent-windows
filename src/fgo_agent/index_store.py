@@ -125,8 +125,10 @@ def upsert_event(title: str, main_count: int | None = None, free_count: int | No
         ev["archived"] = False
         ev["archived_at"] = None
         ev["archive_reason"] = None
-        if valid_until is not None:
-            ev["valid_until"] = str(valid_until).strip() or None
+        # A re-verification without a newly observed end date returns the
+        # record to the normal last_verified_at + TTL policy.  Keeping an old
+        # expired valid_until would make the refresh ineffective.
+        ev["valid_until"] = str(valid_until).strip() if valid_until is not None else None
         ev["seen_count"] = int(ev.get("seen_count") or 0) + 1
         if main_count is not None:
             ev["main_count"] = max(0, int(main_count))

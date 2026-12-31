@@ -5,8 +5,10 @@ Schema v2 (v1 files are migrated on first load):
   skill_command, wave_actions, predicted_turns, predicted_damage_margin, notes,
   success/fail/active (legacy mirrors), tier, stats, revision, last_result, last_failure.
 
-tier is a lifecycle hint for later phases: candidate / verified / probation / disabled.
-This module's v2 schema does not yet change lookup ordering or promotion rules.
+tier is a lifecycle hint: candidate / verified / probation / disabled.  Lookup uses
+the P3 ranking fields (shape and HP precision, tier, Wilson lower bound, EWMA,
+recent outcomes, and sample count), while later lifecycle rules control which
+trial tiers are exposed by default.
 """
 from __future__ import annotations
 
@@ -86,7 +88,7 @@ def _apply_lifecycle(s: dict) -> None:
         new_tier = "disabled"; reason = f"{fail_streak}连败 → disabled"
     elif fail_streak >= int(rules["probation_fail_streak"]):
         new_tier = "probation"; reason = f"{fail_streak}连败 → probation"
-    elif (tier in ("candidate", "probation", "disabled")
+    elif (tier in ("candidate", "probation")
           and success_streak >= int(rules["promote_streak"])
           and total >= int(rules["promote_min_runs"])
           and success_rate >= float(rules["promote_min_success_rate"])):
@@ -275,6 +277,7 @@ def save_script(name: str, shape: str, hp_per_wave: list[int] | None, party: lis
                     "auto_extracted": bool(auto_extracted or old.get("auto_extracted", False)),
                     "extraction": (dict(extraction) if extraction is not None
                                    else old.get("extraction") or {})})
+        old["active"] = is_usable(old)
         if is_new:
             old["last_verified_at"] = now
             old["stale"] = False
@@ -313,6 +316,13 @@ def _support_matches(s: dict, available: str) -> bool:
     return any(len(_norm(t)) >= 2 and _norm(t) in hay for t in tokens)
 
 
+def is_usable(script: dict) -> bool:
+    """Apply the same isolation policy to lookup and direct execution by ID."""
+    return bool(script.get("active", True) and script.get("tier") != "disabled"
+                and not script.get("archived") and not script.get("quarantined")
+                and not (script.get("auto_extracted") and not any(script.get("party") or [])))
+
+
 def lookup(shape: str, hp_per_wave: list[int] | None = None, tolerance: float = 0.25,
            include_candidates: bool | None = None,
            support_available: str | None = None, include_stale: bool = False,
@@ -325,9 +335,10 @@ def lookup(shape: str, hp_per_wave: list[int] | None = None, tolerance: float = 
     with _lock:
         scripts = _load()["scripts"]
     for s in scripts:
-        if (not s.get("active", True) or s.get("tier") == "disabled"
-                or s.get("archived") or s.get("quarantined")
-                or s.get("shape") not in (shape, "*")):
+        if not is_usable(s) or s.get("shape") not in (shape, "*"):
+            continue
+        # A wildcard with no HP evidence cannot answer a concrete formation query.
+        if s.get("shape") == "*" and shape != "*" and not (hp and s.get("hp_per_wave")):
             continue
         s = dict(s)
         if not s.get("last_verified_at"):
@@ -368,19 +379,15 @@ def lookup(shape: str, hp_per_wave: list[int] | None = None, tolerance: float = 
                              "ewma": health["ewma"], "recent_rate": health["recent_rate"],
                              "recent_n": len(recent), "samples": success + fail,
                              "support_checked": bool(support_available)}
+        health["trial_only"] = (s.get("tier") != "verified" or s.get("shape") == "*"
+                                or (bool(hp) and s.get("hp_fit") is None)
+                                or not str(s.get("skill_command") or "").strip())
         out.append(health)
-    verified = [r for r in out if r.get("tier") == "verified"]
     if include_candidates is False:
-        out = verified
-    elif include_candidates is True:
-        # Explicit allowance: candidates may be trialled beside verified; probation is
-        # still only eligible when no verified script matches.
-        if verified:
-            out = [r for r in out if r.get("tier") != "probation"]
-        # no verified matches: out already contains candidate/probation trials
-    else:
-        # Default: only verified. If there is none, return non-verified trials.
-        out = verified if verified else [r for r in out if r.get("tier") in ("candidate", "probation")]
+        out = [r for r in out if r.get("tier") == "verified"]
+    elif any(not r["trial_only"] for r in out):
+        out = [r for r in out if not r["trial_only"]
+               or (include_candidates and r.get("tier") != "probation")]
     tier_rank = {"verified": 3, "probation": 2, "candidate": 1}
     out.sort(key=lambda r: (
         r.get("shape") == shape,
@@ -407,8 +414,8 @@ def lookup(shape: str, hp_per_wave: list[int] | None = None, tolerance: float = 
         if srow.get("ewma") is not None:
             why.append(f"EWMA {srow['ewma']:.2f}")
         why.append(f"样本{srow['ranking']['samples']}")
-        if srow.get("tier") == "candidate":
-            why.append("仅候选试验")
+        if srow["trial_only"]:
+            why.append("仅供试验")
         srow["why_selected"] = "；".join(why)
     if include_stale:
         for srow in stale_out:
@@ -515,6 +522,7 @@ def record_result(script_id: str, success: bool, actual_turns: int = 0,
                 s["quarantined"] = False
                 s["quarantined_released_at"] = now
                 quarantine_release = f"连续{int(stats.get('success_streak') or 0)}成功重新验证 → 解除 quarantine"
+        s["active"] = is_usable(s)
         s["revision"] = int(s.get("revision") or 0) + 1
         _save(doc)
         _snapshot(s, "record_result")
@@ -557,6 +565,7 @@ def quarantine_script(script_id: str, reason: str = "manual quarantine") -> bool
         if s is None:
             return False
         s["quarantined"] = True
+        s["active"] = False
         s["quarantined_at"] = time.time()
         s["quarantine_reason"] = reason
         s["revision"] = int(s.get("revision") or 0) + 1
@@ -575,6 +584,7 @@ def release_quarantine_script(script_id: str, reason: str = "manual revalidation
         if s is None:
             return False
         s["quarantined"] = False
+        s["active"] = is_usable({**s, "active": True})
         s["quarantine_released_at"] = time.time()
         s["quarantine_release_reason"] = reason
         s["revision"] = int(s.get("revision") or 0) + 1
@@ -615,7 +625,7 @@ def dedupe_candidates(shape: str | None = None) -> list[dict]:
         scripts = doc["scripts"]
         groups: dict[str, list[dict]] = {}
         for s in scripts:
-            if s.get("archived") or s.get("quarantined") or s.get("tier") not in ("candidate", "verified"):
+            if not is_usable(s) or s.get("tier") not in ("candidate", "verified"):
                 continue
             if shape is not None and _norm_shape(shape) not in (s.get("shape"), "*"):
                 continue
@@ -647,7 +657,7 @@ def dedupe_candidates(shape: str | None = None) -> list[dict]:
         if cap > 0:
             by_shape: dict[str, list[dict]] = {}
             for s in scripts:
-                if s.get("archived") or s.get("quarantined") or s.get("tier") != "candidate":
+                if not is_usable(s) or s.get("tier") != "candidate":
                     continue
                 if shape is not None and _norm_shape(shape) not in (s.get("shape"), "*"):
                     continue

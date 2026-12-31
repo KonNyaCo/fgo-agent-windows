@@ -21,7 +21,25 @@ import kotlin.concurrent.thread
  * JSON lines on stdin/stdout. Each request is {"cmd": ..., ...}; each reply is
  * {"ok": true, ...} or {"ok": false, "error": ...}. FGA's own logs go to stderr.
  */
-fun main() {
+// This path is also used by the board and must never initialize ADB or OpenCV.
+fun main(args: Array<String>) {
+    if (args.contentEquals(arrayOf("--validate"))) {
+        System.`in`.bufferedReader(Charsets.UTF_8).forEachLine { command ->
+            val result = try {
+                val plan = checkedPlan(command)
+                buildJsonObject {
+                    put("ok", true)
+                    putJsonArray("turns") {
+                        for (stage in plan.stages) add(JsonPrimitive(stage.size))
+                    }
+                }
+            } catch (_: Exception) {
+                buildJsonObject { put("ok", false) }
+            }
+            println(result)
+        }
+        return
+    }
     nu.pattern.OpenCV.loadLocally()
     val component = DaggerBridgeComponent.create()
     val flow = Flow(component)
@@ -60,10 +78,15 @@ private fun JsonObject.ints(key: String) = this[key]?.jsonArray?.map { it.jsonPr
 private fun handle(flow: Flow, request: JsonObject): JsonObject = buildJsonObject {
     put("ok", true)
     when (val cmd = request["cmd"]?.jsonPrimitive?.content) {
+        "fixed_turn" -> {
+            flow.fixedTurn(request["command"]!!.jsonPrimitive.content,
+                request["wave"]!!.jsonPrimitive.int, request["turn"]!!.jsonPrimitive.int)
+        }
+        "fixed_repeat" -> flow.fixedRepeat()
         "screen" -> put("screen", flow.screen())
         "peek_screen" -> put("screen", flow.peekScreen())
-        "advance" -> {
-            val screen = flow.advance(request["timeout"]?.jsonPrimitive?.int ?: 120)
+        "advance", "fixed_advance" -> {
+            val screen = flow.advance(request["timeout"]?.jsonPrimitive?.int ?: 120, fixed = cmd == "fixed_advance")
             put("screen", screen)
             put("saw_result", flow.lastAdvanceSawResult)
             if (screen == "battle") put("battle", toJson(flow.battleInfo()))

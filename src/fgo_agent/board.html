@@ -159,6 +159,12 @@
   .bar .note { color: #bcdcff; margin: 0; }
   .toast { position: fixed; right: 16px; bottom: 72px; background: #fff; color: var(--ink); border: 1px solid var(--rim); padding: 10px 14px; border-radius: 6px;
            display: none; z-index: 9; box-shadow: 0 4px 14px rgba(10, 40, 90, .3); }
+  #queue select, #queue input[type=text] { font: inherit; padding: 6px 8px; max-width: 100%; min-width: 0; color: var(--ink); background: #fff; border: 1px solid var(--rim); border-radius: 4px; }
+  #fixedEditor { border-top: 1px solid var(--rim2); padding-top: 10px; }
+  #fixedEditor summary { font-weight: 700; cursor: pointer; }
+  #fixedEditor .note, #fixedStatus { line-height: 1.65; margin: 8px 0; overflow-wrap: anywhere; }
+  #fixedEditor label { max-width: 100%; }
+  #fixedQuest { width: 220px; }
   .field { display: flex; flex-direction: column; gap: 4px; font-weight: 700; font-size: 12px; color: var(--ink2); }
   .field input[type=text], .field input[type=password], .field input[type=number], .field select {
     background: #fff; color: var(--ink); border: 1px solid var(--rim); border-radius: 4px;
@@ -246,12 +252,47 @@
   <section id="live"><iframe id="liveFrame" title="实时游戏画面" style="width:100%;border:0;display:block;height:calc(100vh - 150px);min-height:420px"></iframe></section>
 
   <section id="queue">
+    <div class="panel"><div class="head">纯脚本周回 <span class="en">本地执行 · 0 Token</span></div>
+      <div class="body">
+        <div class="row">
+          <select id="fixedRoute" aria-label="已保存路线"></select>
+          <label>场次 <input type="number" id="fixedCount" value="1" min="1" max="100"></label>
+          <button class="sq" id="fixedAdd">加入纯脚本队列</button><button class="sq light" id="fixedReload">刷新</button>
+        </div>
+        <p class="note" id="fixedStatus">正在读取本地路线…</p>
+        <details id="fixedEditor"><summary>第一次使用？创建本地路线</summary>
+          <div class="row" style="margin-top:12px"><label>本地方案 <select id="fixedPlan"></select></label></div>
+          <p class="note" id="fixedDescription"></p>
+          <div class="row">
+            <input type="text" id="fixedLabel" maxlength="80" placeholder="路线名称">
+            <input type="text" id="fixedQuest" placeholder="关卡 ID 或唯一英文代号">
+            <label>阶段 <input type="number" id="fixedPhase" min="1" value="1"></label>
+            <label>实际波数 <input type="number" id="fixedWaves" min="1" placeholder="波数"></label>
+          </div>
+          <div class="note" style="background:#eef7ff;padding:9px;border-radius:5px">
+             <b>操作顺序</b> ①选择路线模板 ②在游戏里打开对应页面 ③点击下面的步骤按钮读取画面 ④可点击“让模型找目标” ⑤看黄色圆圈，位置正确就采用，位置不对就直接在截图上点。最后填写关卡 ID、阶段和波数，勾选确认后保存。
+             关卡、助战、出击是必填步骤。确认页和切队只在这条路线会出现时登记。模型只给位置建议，不会点击游戏，也不会替你保存路线。未配置图片模型时，直接在截图上点选即可。
+           </div>
+          <div id="fixedMarks" class="row"></div>
+          <div class="row" style="margin-top:6px">
+            <button class="sq" id="fixedSuggest" disabled>让模型找目标</button>
+            <button class="sq light" id="fixedAccept" disabled>采用模型建议</button>
+             <label class="note"><input id="fixedAutoAccept" type="checkbox"> 高置信度时自动采用（至少 90%）</label>
+            <span class="note" id="fixedStep">先按一个步骤按钮</span>
+          </div>
+          <div class="note" id="fixedHint" role="status"></div>
+          <canvas hidden id="fixedCanvas" style="width:100%;max-width:920px;cursor:crosshair"></canvas>
+          <label class="note" style="display:block"><input id="fixedConfirm" type="checkbox"> 已核对每个目标、敌人、助战、队伍顺序、礼装与出击消耗。仅使用自然体力，无需其他入场资源。</label>
+          <div class="row"><button class="sq" id="fixedSave">保存路线</button><button class="sq light" id="fixedClear">清除本次标记</button></div>
+        </details>
+      </div>
+    </div>
     <div class="panel"><div class="head">任务队列 <span class="en">给 Agent 的指令</span></div>
       <div class="body">
-        <div class="row" style="margin-bottom:10px"><button class="go" id="runBtn">开始执行</button><button class="sq red" id="stopBtn">停止</button><span class="note" id="runstate" style="margin:0"></span></div>
+        <div class="row" style="margin-bottom:10px"><button class="go" id="runBtn">开始纯脚本</button><button class="sq light" id="legacyBtn">运行旧版任务（调用模型）</button><button class="sq red" id="stopBtn">停止</button><span class="note" id="runstate" style="margin:0"></span></div>
         <div id="tasks"></div>
       </div></div>
-    <div class="panel"><div class="head">自定义任务</div>
+    <div class="panel"><div class="head">自定义任务 · 旧版模型模式</div>
       <div class="body">
         <textarea id="customText" placeholder="用自然语言写下任何任务，例如：清完今天的日常"></textarea>
         <div class="row" style="margin-top:8px"><span class="note" style="margin:0">苹果预算</span><input type="number" id="customApples" min="0" value="5"><button class="sq" id="customBtn">添加</button></div>
@@ -314,7 +355,7 @@ function face(s) {
 }
 const KIND = {interlude: "幕间", strengthening: "强化"};
 const STATUS = {queued: "排队中", running: "运行中", done: "已完成", failed: "失败", stopped: "已停止", blocked: "已阻塞"};
-const TASK_KIND = {quests: "关卡", story: "主线", farm: "周回", custom: "自定义"};
+const TASK_KIND = {fixed: "纯脚本", quests: "关卡", story: "主线", farm: "周回", custom: "自定义"};
 const stLabel = (s) => STATUS[s] || s;
 function cond(m) {
   return m.replace(/^bond (\d+) \(has (\d+)\)$/, "羁绊 Lv.$1（现在 $2）")
@@ -526,21 +567,176 @@ function renderFarms() {
     || '<div class="empty">还没有周回方案：点击缺少素材旁的「周回」，让 Agent 探索一个</div>';
 }
 
+const fixedTypes = {quest:"1. 关卡", confirm:"2. 确认页（可选）", support:"3. 助战", switch:"4. 切队（可选）", party:"5. 出击"};
+let fixedData = {routes:[], plans:[]}, marks = {}, reading = false, activeShot = null, activeImage = null, activeKind = null, suggestion = null;
+function fixedMessage(s) { $("fixedHint").textContent = s; }
+function resetMarks() {
+  marks = {}; suggestion = null; activeShot = null; activeImage = null; activeKind = null;
+  $("fixedConfirm").checked = false; $("fixedCanvas").hidden = true;
+  $("fixedSuggest").disabled = true; $("fixedAccept").disabled = true;
+  $("fixedStep").textContent = "先按一个步骤按钮";
+  fixedMessage(""); renderMarks();
+}
+function renderMarks() {
+  $("fixedMarks").replaceChildren();
+  for (const [kind, title] of Object.entries(fixedTypes)) {
+    const btn = document.createElement("button");
+    btn.className = "sq" + (marks[kind] ? "" : " light");
+    btn.textContent = (marks[kind] ? "✓ " : "") + title;
+    btn.onclick = () => readFixed(kind, title);
+    $("fixedMarks").appendChild(btn);
+  }
+}
+async function readFixed(kind, title) {
+  if (reading) return;
+  reading = true;
+  const canvas = $("fixedCanvas");
+  canvas.hidden = true;
+  fixedMessage("正在读取游戏画面…");
+  try {
+    const shot = await post("/api/fixed", {action:"snapshot"});
+    const img = new Image();
+    img.src = "data:image/jpeg;base64," + shot.image;
+    await img.decode();
+    canvas.width = shot.width; canvas.height = shot.height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img,0,0); canvas.hidden = false;
+    activeShot = shot; activeImage = img; activeKind = kind; suggestion = null;
+    $("fixedSuggest").disabled = false; $("fixedAccept").disabled = true;
+    $("fixedStep").textContent = "当前：" + title + "。可以让模型建议，或直接在图上点";
+    fixedMessage("请在预览中标记「" + title + "」。预览上的点击不会操作游戏");
+    canvas.onclick = e => {
+      const rect = canvas.getBoundingClientRect();
+      const x = Math.floor((e.clientX - rect.left) * canvas.width / rect.width);
+      const y = Math.floor((e.clientY - rect.top) * canvas.height / rect.height);
+      marks[kind] = {kind, key:shot.key, x, y};
+      suggestion = null; $("fixedAccept").disabled = true;
+      $("fixedConfirm").checked = false;
+      ctx.drawImage(img,0,0); ctx.strokeStyle = "#ffca33"; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(x,y,20,0,Math.PI*2); ctx.stroke();
+      fixedMessage("已标记「" + title + "」。如果这一步正确，可以切到下一页");
+      renderMarks();
+    };
+  } catch (e) { fixedMessage(e.message); }
+  finally { reading = false; }
+}
+function drawFixedPoint(x, y, color="#ffca33") {
+  const canvas = $("fixedCanvas"), ctx = canvas.getContext("2d");
+  if (!activeImage) return;
+  ctx.drawImage(activeImage,0,0); ctx.strokeStyle = color; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.arc(x,y,22,0,Math.PI*2); ctx.stroke();
+}
+$("fixedSuggest").onclick = async () => {
+  if (!activeShot || !activeKind || reading) return;
+  $("fixedSuggest").disabled = true; $("fixedAccept").disabled = true;
+  fixedMessage("模型正在看这张截图，只会返回坐标建议…");
+  try {
+    suggestion = await post("/api/fixed", {action:"assist", key:activeShot.key, kind:activeKind});
+    drawFixedPoint(suggestion.x, suggestion.y, suggestion.usable ? "#ffca33" : "#ef6c53");
+    $("fixedAccept").disabled = !suggestion.usable;
+    const extra = suggestion.label ? " 看到「" + suggestion.label + "」" : "";
+    const tokenText = suggestion.usage_tokens == null ? "" : "，本次约 " + suggestion.usage_tokens + " token";
+    fixedMessage((suggestion.usable ? "模型建议可用，置信度 " : "模型把握不足，请人工选择，置信度 ") +
+      Math.round(suggestion.confidence * 100) + "%" + tokenText + extra + " " + (suggestion.reason || ""));
+    if (suggestion.usable) {
+      if (suggestion.quest_id && !$("fixedQuest").value) $("fixedQuest").value = suggestion.quest_id;
+      if (suggestion.phase && !$("fixedPhase").value) $("fixedPhase").value = suggestion.phase;
+      if (suggestion.waves && !$("fixedWaves").value) $("fixedWaves").value = suggestion.waves;
+      const auto = $("fixedAutoAccept").checked && suggestion.confidence >= 0.90;
+      if (auto) acceptFixedSuggestion(true);
+    }
+  } catch (e) {
+    fixedMessage("模型建议失败，请直接在截图上点选。 " + e.message);
+  } finally { $("fixedSuggest").disabled = false; }
+};
+ function acceptFixedSuggestion(automatic=false) {
+   if (!suggestion || !activeShot || !suggestion.usable) return false;
+   marks[activeKind] = {kind:activeKind, key:activeShot.key, x:suggestion.x, y:suggestion.y};
+   $("fixedConfirm").checked = false; $("fixedAccept").disabled = true;
+   fixedMessage(automatic ? "模型已自动采用高置信度坐标。仍请检查黄色圆圈" : "已采用模型建议。请核对黄色圆圈，错了就直接在图上重新点");
+   renderMarks();
+   return true;
+ }
+ $("fixedAccept").onclick = () => { acceptFixedSuggestion(false); };
+function describePlan() {
+  const p = fixedData.plans.find(p => p.id === $("fixedPlan").value);
+  $("fixedSave").disabled = !p || !!p.errors.length;
+  $("fixedQuest").value = p?.quest_id || ""; $("fixedQuest").readOnly = !!p?.quest_id;
+  $("fixedDescription").textContent = !p ? "暂无可用的本地方案" :
+    [p.party.map((s,i) => (i+1) + " " + (s || "空")).join(" · "), "助战 " + p.support,
+     p.assist ? "助战礼装 " + (p.assist.equip || []).filter(Boolean).join(" / ") + " · 技能 " + (p.assist.skills_level || []).slice(0,3).join("/") + " · NP " + (p.assist.np_level || "需核对") : "",
+     "御主礼装 " + (p.mystic_code || "需核对"), (p.ces || []).join(" / "),
+     p.errors.join("，") || ("FGA " + p.command + " · " + p.turns.length + " 波")].filter(Boolean).join("  ｜  ");
+  resetMarks();
+}
+function selectRoute() {
+  const r = fixedData.routes.find(r => r.id === $("fixedRoute").value);
+  $("fixedAdd").disabled = !r;
+  $("fixedCount").max = r?.validated ? 100 : 1;
+  $("fixedCount").value = 1;
+  $("fixedStatus").textContent = r ? (r.validated ? "已记录通关。每次都核对选关、助战和队伍。" : "新路线只能先试跑 1 场。") +
+    " 开始前停在标记的选关页。消耗游戏体力，遇到不匹配或体力不足会暂停。" : "还没有已绑定的路线。展开下方设置完成首次标记。";
+}
+async function loadFixed(prefer) {
+  try {
+    const resp = await fetch("/api/fixed");
+    const data = await resp.json(); if (!resp.ok) throw new Error(data.error);
+    const prev = prefer || $("fixedRoute").value, selectedPlan = $("fixedPlan").value;
+    fixedData = data;
+    $("fixedRoute").replaceChildren(...data.routes.map(r => new Option(r.label + " · " + r.quest_id + " / " + r.phase, r.id)));
+    if (data.routes.some(r => r.id === prev)) $("fixedRoute").value = prev;
+    $("fixedPlan").replaceChildren(...data.plans.map(p => new Option((p.errors.length ? "不可用 · " : "") + p.name, p.id)));
+    $("fixedPlan").value = data.plans.find(p=>p.id===selectedPlan)?.id || data.plans.find(p=>!p.errors.length)?.id || "";
+    if (!selectedPlan || selectedPlan !== $("fixedPlan").value) describePlan();
+    selectRoute();
+  } catch (e) { $("fixedStatus").textContent = e.message; $("fixedAdd").disabled = true; }
+}
+$("fixedSave").onclick = async () => {
+  try {
+    const saved = await post("/api/fixed",{action:"save", plan:$("fixedPlan").value, label:$("fixedLabel").value,
+      quest_id:$("fixedQuest").value, phase:$("fixedPhase").value, waves:Number($("fixedWaves").value),
+      steps:Object.keys(fixedTypes).filter(k=>marks[k]).map(k=>marks[k]), confirmed:$("fixedConfirm").checked});
+    resetMarks(); $("fixedEditor").open = false; await loadFixed(saved.id); toast("已保存。首次仅试跑一场");
+  } catch(e) { fixedMessage(e.message); }
+};
+$("fixedClear").onclick = resetMarks;
+$("fixedReload").onclick = () => loadFixed();
+$("fixedPlan").onchange = describePlan;
+$("fixedRoute").onchange = selectRoute;
+$("fixedAdd").onclick = async () => {
+  const r = fixedData.routes.find(r => r.id === $("fixedRoute").value);
+  const count = Number($("fixedCount").value);
+  if (!r || !$("fixedCount").checkValidity() || !count) return toast("请核对路线和场次");
+  try {
+    await post("/api/queue",{kind:"fixed",title:r.label + " · " + count + " 场",payload:{route:r.id,count}});
+    await renderQueue(); toast("已加入纯脚本队列");
+  } catch(e) { toast(e.message); }
+};
+$("legacyBtn").onclick = async () => {
+  if (!confirm("仅运行旧版任务。它们会调用模型并可能产生较高费用，是否继续？")) return;
+  try { await post("/api/queue/run?mode=legacy"); renderQueue(); } catch(e) { toast(e.message); }
+};
+
+let wasRunning = false;
 async function renderQueue() {
   const s = await (await fetch("/api/queue")).json();
   const active = s.tasks.filter((t) => t.status === "queued" || t.status === "running").length;
   $("c-queue").textContent = active || "";
   $("runstate").textContent = s.runner ? "Agent 正在执行任务队列" : s.agent ? "另一个 Agent 正在玩游戏" : s.syncing ? "正在同步账号" : "空闲";
-  $("runBtn").disabled = s.runner || s.agent || s.syncing || !active;
+  const busy = s.runner || s.agent || s.syncing;
+  $("runBtn").disabled = busy || !s.tasks.some(t=>t.status==="queued" && t.kind==="fixed");
+  $("legacyBtn").disabled = busy || !s.tasks.some(t=>t.status==="queued" && t.kind!=="fixed");
+  if (wasRunning && !busy && $("queue").classList.contains("on")) loadFixed();
+  wasRunning = !!busy;
   $("stopBtn").disabled = !s.runner;
   $("syncBtn").disabled = s.runner || s.agent || s.syncing;
   $("syncBtn").textContent = s.syncing ? "同步中…" : "同步";
   $("tasks").innerHTML = s.tasks.slice().reverse().map((t) => `
     <div class="task"><span class="st ${t.status}">${stLabel(t.status)}</span>
       <div class="info"><div class="qt" style="font-size:14px">${esc(t.title)}</div>
-        <div class="meta">${TASK_KIND[t.kind] || t.kind}${t.apples != null ? ` · ≤${t.apples} 个苹果` : ""}${t.cost ? ` · $${t.cost.toFixed(2)}` : ""}${t.turns ? ` · ${t.turns} 回合` : ""}</div>
-        ${t.report ? `<details><summary>报告</summary><div class="note" style="white-space:pre-wrap">${esc(t.report)}</div></details>` : ""}</div>
-      ${t.status === "stopped" || t.status === "failed" || t.status === "blocked" ? `<button class="sq" data-retry="${t.id}">重试</button>` : ""}
+        <div class="meta">${esc(TASK_KIND[t.kind] || t.kind)}${t.kind === "fixed" ? ` · 已通关 ${t.fixed_completed || 0}/${t.payload.count}` : " · 旧版模型"}${t.model_requests != null ? ` · ${t.model_requests} 次请求 · ${t.usage_tokens.toLocaleString()} Token${t.usage_unknown ? "（部分未知）" : ""}` : ""}${t.apples != null ? ` · ≤${t.apples} 个苹果` : ""}${t.cost ? ` · $${t.cost.toFixed(2)}` : ""}${t.turns ? ` · ${t.turns} 轮模型交互` : ""}</div>
+        ${t.fixed_pending && t.status !== "running" ? `<div class="note">出击结果未知，已禁止重试。请核对战果后按剩余场次新建任务。</div>` : ""}${t.error ? `<div class="note">${esc(t.error)}</div>` : ""}${t.report && t.report !== t.error ? `<details><summary>报告</summary><div class="note" style="white-space:pre-wrap">${esc(t.report)}</div></details>` : ""}</div>
+      ${!t.fixed_pending && (t.status === "stopped" || t.status === "failed" || t.status === "blocked") ? `<button class="sq" data-retry="${t.id}">${t.kind === "fixed" ? "重试" : "重新排队"}</button>` : ""}
       ${t.status !== "running" ? `<button class="sq light" data-del="${t.id}">✕</button>` : ""}</div>`).join("")
     || '<div class="empty">还没有任务</div>';
 }
@@ -571,6 +767,7 @@ document.addEventListener("click", async (e) => {
       document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b === el));
       document.querySelectorAll("section").forEach((s) => s.classList.toggle("on", s.id === el.dataset.tab));
       $("title").textContent = el.dataset.title; $("titleEn").innerHTML = el.dataset.en;
+      if (el.dataset.tab === "queue") loadFixed();
       if (el.dataset.tab === "live" && !$("liveFrame").src) $("liveFrame").src = "/live?embed=1";
     } else if (el.dataset.api) {
       const p = (llmCatalog && llmCatalog.providers || [])[Number(el.dataset.api)];
@@ -616,7 +813,7 @@ $("customBtn").onclick = async () => {
   try { await post("/api/queue", {kind: "custom", title: text.slice(0, 80), payload: {text}, apples: Number($("customApples").value)}); $("customText").value = ""; renderQueue(); }
   catch (err) { toast(err.message); }
 };
-$("runBtn").onclick = async () => { try { await post("/api/queue/run"); toast("Agent 开始执行了"); renderQueue(); } catch (err) { toast(err.message); } };
+$("runBtn").onclick = async () => { try { await post("/api/queue/run"); toast("开始执行纯脚本队列"); renderQueue(); } catch (err) { toast(err.message); } };
 $("stopBtn").onclick = async () => { try { await post("/api/queue/stop"); renderQueue(); } catch (err) { toast(err.message); } };
 $("syncBtn").onclick = async () => {
   try {

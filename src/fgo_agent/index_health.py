@@ -24,6 +24,31 @@ def _run_ttl_days() -> float:
 TTL_DAYS = _run_ttl_days()
 
 
+def configured_ttl_days() -> float:
+    """Return the current index TTL.
+
+    ``FGO_INDEX_TTL_DAYS`` is a runtime configuration knob.  Keeping the
+    environment lookup here means a long-running server observes an updated
+    setting without requiring every caller to reload this module.  The public
+    ``TTL_DAYS`` constant remains for compatibility with older integrations
+    and can still be overridden in tests when the environment is unset.
+    """
+    raw = os.environ.get("FGO_INDEX_TTL_DAYS")
+    if raw is not None:
+        try:
+            value = float(raw)
+            if value >= 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+        return 30.0
+    try:
+        value = float(TTL_DAYS)
+        return value if value >= 0 else 30.0
+    except (TypeError, ValueError):
+        return 30.0
+
+
 def _date_only(text: str) -> bool:
     return bool(re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", text.strip()))
 
@@ -75,7 +100,7 @@ def evaluate(record: dict, *, ttl_days: float | None = None, now: float | None =
     * a changed Atlas digest invalidates a flow that recorded an older digest.
     """
     now = time.time() if now is None else float(now)
-    ttl_days = TTL_DAYS if ttl_days is None else float(ttl_days)
+    ttl_days = configured_ttl_days() if ttl_days is None else float(ttl_days)
     out = dict(record)
     last_raw = record.get("last_verified_at")
     if last_raw is None:

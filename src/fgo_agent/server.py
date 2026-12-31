@@ -16,7 +16,7 @@ import numpy as np
 
 from mcp.server.mcpserver import Image, MCPServer
 
-from . import account, atlas, memory, runtime_profile
+from . import account, atlas, memory, runtime_profile, team_synergy
 from .bgo import default_registry
 from .bridge import Bridge
 from .device import Device, encode_jpeg
@@ -31,8 +31,13 @@ Start with `look`. After anything that starts animations or loading (a battle tu
 quest, leaving results) call `advance`: it runs FGA's handling of story skip, results, drops,
 bond and wave transitions, and returns when you have a decision to make.
 In battle, act with FGA's skill notation (`act`), then `open_cards` and `play_cards`.
-Before a quest, read its Japanese name off the screen, call `find_quest`, then `prepare_battle`
-so you know every wave's enemies and your own kit.
+  On the support screen, call `select_support` before using any filter or sort control. If the
+  target is absent from the current list, call `refresh_support`. On its first use, read the
+  refresh button from the screenshot and call `record_support_refresh_button` once. If a refresh
+  confirmation dialog appears, record its affirmative button with
+  `record_support_refresh_confirm_button` and call `confirm_support_refresh`. Never treat filter
+  or sort as a refresh. Before a quest, read its Japanese name off the screen, call `find_quest`,
+  then `prepare_battle` so you know every wave's enemies and your own kit.
 Set your goal with `set_goal` at the start; it is echoed in every result. Before spending
 skills on a bar, check `estimate_np_damage`: use only what the bar needs.
 You keep memory between sessions: start every session with `read_notes`. `roster`, `list_ces`,
@@ -69,6 +74,8 @@ _last_thumb: np.ndarray | None = None
 _unchanged = 0
 _learn_pending: dict | None = None
 _active_party: list[str] = []
+_active_quest = ""
+_support_refresh_confirmation_pending = False
 
 
 def set_active_party(party: list[str] | None) -> None:
@@ -99,10 +106,12 @@ def _clear_learning() -> None:
 def reset_battle_context(*, reset_bridge: bool = False) -> None:
     """Clear per-battle module state so an earlier battle's brief/learning/party never leaks
     into the next fight (Issue 2 guard)."""
-    global _brief, _learn_pending, _active_party
+    global _brief, _learn_pending, _active_party, _active_quest, _support_refresh_confirmation_pending
+    _active_quest = ""
     _brief = None
     _learn_pending = None
     _active_party = []
+    _support_refresh_confirmation_pending = False
     if reset_bridge and _bridge is not None:
         try:
             _bridge.call("reset_battle")
@@ -117,6 +126,47 @@ def _in_picker_card_grid(x: int, y: int, width: int, height: int) -> bool:
     if width <= 0 or height <= 0:
         return False
     return (0.05 * width <= x <= 0.90 * width) and (0.24 * height <= y <= 0.87 * height)
+
+
+def _picker_thumb(image: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    return cv2.resize(gray, (96, 54), interpolation=cv2.INTER_AREA)
+
+
+def _servant_picker_tap(pending: dict, x: int, y: int, before: np.ndarray,
+                        after: np.ndarray, screen: str | None) -> bool:
+    """A servant tap must itself dismiss the picker. Dialog buttons can also
+    briefly produce 'unknown', so track the filter/sort overlay across taps."""
+    h, w = before.shape[:2]
+    if after.shape[:2] != (h, w) or pending.get("armed_screen") != "support":
+        return False
+    if y < 0.24 * h:
+        if x > 0.50 * w:
+            pending["modal"] = _picker_thumb(after)
+        else:
+            _clear_learning()
+        return False
+    if y >= 0.84 * h:
+        if x >= 0.70 * w and screen == "support":
+            pending.pop("modal", None)
+        elif x <= 0.25 * w:
+            _clear_learning()
+        return False
+    if not _in_picker_card_grid(x, y, w, h):
+        return False
+    modal = pending.get("modal")
+    pre = _picker_thumb(before)
+    if modal is not None:
+        # A dialog may also have been dismissed without a tap (e.g. external Back).
+        # Its header stays dimmed while changing filter options in the body.
+        if cv2.absdiff(pre[:10], modal[:10]).mean() < 30:
+            return False
+        pending.pop("modal", None)
+    # Keep the whole portrait crop within the picker content, above the footer.
+    if not (0.285 * h <= y <= 0.795 * h and 0.08 * w <= x <= 0.87 * w):
+        return False
+    return (screen in ("unknown", "formation", "party_formation")
+            and cv2.absdiff(pre, _picker_thumb(after)).mean() >= 18.0)
 
 
 def _auto_learn_from_point(pending: dict, x: int, y: int, *, image_override: np.ndarray | None = None) -> dict:
@@ -139,7 +189,15 @@ def _auto_learn_from_point(pending: dict, x: int, y: int, *, image_override: np.
         y_center = y
     x0 = max(0, min(W - cw, int(x - cw / 2)))
     y0 = max(0, min(H - ch, int(y_center - ch / 2)))
-    rec = template_index.record(kind, pending["name"], image, x0, y0, cw, ch)
+    variant = None
+    if kind == "servant":
+        if not 1.15 <= cw / ch <= 1.4 or not _in_picker_card_grid(x, y, W, H):
+            raise ValueError("Unexpected servant portrait geometry")
+        # An existing portrait can simply be off screen. Never overwrite it
+        # when a failed search is followed by a tentative manual selection.
+        if template_index._candidates(kind, pending["name"]):
+            variant = f"picker-{W}x{H}-{time.time_ns()}"
+    rec = template_index.record(kind, pending["name"], image, x0, y0, cw, ch, variant=variant)
     tid = rec.get("id")
     verify_hint = (
         f"已自动建档模板 {tid}（{pending['name']}）。请立即核对编队页刚选入槽位的职阶/星级/名称"
@@ -251,7 +309,7 @@ def tap(x: int, y: int, wait: float = 1.0) -> list:
         try:
             pre_tap_img = device().screenshot()
         except Exception:
-            pre_tap_img = _learn_pending.get("image")
+            _clear_learning()  # Never learn from a stale pre-filter frame.
     device().tap(x, y)
     time.sleep(wait)
     extra: dict = {}
@@ -260,64 +318,32 @@ def tap(x: int, y: int, wait: float = 1.0) -> list:
         if time.time() - p.get("armed_at", 0) > 180:
             _learn_pending = None
         else:
-            img_before = pre_tap_img if pre_tap_img is not None else p["image"]
-            H, W = img_before.shape[:2]
-            in_grid = _in_picker_card_grid(int(x), int(y), W, H)
             try:
                 after_img = device().screenshot()
-                # Check visual delta against the fresh pre-tap picker screenshot.
-                g0 = cv2.resize(cv2.cvtColor(img_before, cv2.COLOR_BGR2GRAY), (96, 54), interpolation=cv2.INTER_AREA)
-                g1 = cv2.resize(cv2.cvtColor(after_img, cv2.COLOR_BGR2GRAY), (96, 54), interpolation=cv2.INTER_AREA)
-                diff_mean = float(cv2.absdiff(g0, g1).mean())
-            except Exception:
-                diff_mean = 0.0
-            try:
                 after = bridge().call("screen")["screen"]
-            except Exception:
-                after = None
-            if after is not None:
                 extra["screen"] = after
-            armed_screen = p.get("armed_screen")
-            # For servant pickers, FGA detects the CN picker as screen="support"; opening
-            # the filter modal keeps screen=="support", whereas selecting a servant exits
-            # back to formation (screen=="unknown"). Require leaving the picker screen.
-            left_picker = (
-                after is not None
-                and (
-                    (armed_screen and after != armed_screen)
-                    or (not armed_screen and after != "support")
-                )
-            )
-            if in_grid:
-                p["candidate"] = {"x": int(x), "y": int(y), "image": img_before.copy()}
-                if p["kind"] == "servant" and diff_mean >= 18.0 and left_picker:
-                    try:
+                h, w = pre_tap_img.shape[:2]
+                if p["kind"] == "servant":
+                    if _servant_picker_tap(p, x, y, pre_tap_img, after_img, after):
                         extra["learned_template"] = _auto_learn_from_point(
-                            p, int(x), int(y), image_override=img_before
-                        )
-                    except Exception as exc:
-                        extra["learn_failed"] = f"{type(exc).__name__}: {exc}"
-                    _learn_pending = None
-                else:
-                    extra["learning_candidate"] = {"kind": p["kind"], "name": p["name"],
-                                                   "center": [int(x), int(y)]}
-            else:
-                # Tap outside the card grid (e.g. Confirm button on bottom-right, or Cancel/Filter).
-                # Only persist if a card-grid candidate was already tapped AND we pressed bottom-right Confirm
-                # (not Cancel/Back on bottom-left or Filter on top).
-                is_confirm_zone = (int(x) >= 0.72 * W and int(y) >= 0.84 * H)
-                if p.get("candidate") and is_confirm_zone:
+                            p, x, y, image_override=pre_tap_img)
+                        _clear_learning()
+                elif x <= 0.25 * w and y >= 0.84 * h:
+                    _clear_learning()
+                elif x >= 0.72 * w and y >= 0.84 * h and p.get("candidate"):
                     c = p["candidate"]
-                    try:
-                        extra["learned_template"] = _auto_learn_from_point(
-                            p, c["x"], c["y"], image_override=c.get("image")
-                        )
-                    except Exception as exc:
-                        extra["learn_failed"] = f"{type(exc).__name__}: {exc}"
-                    _learn_pending = None
-                elif int(x) <= 0.25 * W and int(y) >= 0.84 * H:
-                    # Cancel / Back on bottom-left aborts learning cleanly.
-                    _learn_pending = None
+                    extra["learned_template"] = _auto_learn_from_point(
+                        p, c["x"], c["y"], image_override=c["image"])
+                    _clear_learning()
+                elif _in_picker_card_grid(x, y, w, h):
+                    p["candidate"] = {"x": x, "y": y, "image": pre_tap_img}
+                    extra["learning_candidate"] = {"kind": p["kind"], "name": p["name"],
+                                                   "center": [x, y]}
+                else:
+                    p["candidate"] = None
+            except Exception as exc:
+                extra["learn_failed"] = f"{type(exc).__name__}: {exc}"
+                _clear_learning()
     return _view(extra)
 
 
@@ -461,6 +487,17 @@ def open_cards() -> list:
             "严禁按印象改名或错配技能，必须以 servant_name 与场上栏位为准。"
         ),
     }
+    if _active_quest:
+        frontline = []
+        battle_servants = battle_servants or {}
+        for pos in range(1, 4):
+            team_slot = str(battle_servants.get(str(pos)) or 0)
+            frontline.append(_active_party[int(team_slot)-1] if team_slot.isdigit()
+                             and 1 <= int(team_slot) <= len(_active_party) else "")
+        extra["team_decisions"] = [
+            {"id": case["id"], **team_synergy.evaluate(case, cards=cards)}
+            for case in team_synergy.lookup(_active_quest, frontline)
+        ]
     if conflicts:
         extra["card_owner_conflict"] = conflicts
     if missing_names:
@@ -634,6 +671,8 @@ def register_party(
     party: list[str],
     quest_name: str = "",
     enemy_classes: list[str] | None = None,
+    ces: list[str] | None = None,
+    mystic_code: str = "",
 ) -> str:
     """Register the current fight's 1..6 party member names WITHOUT needing an Atlas quest_id
     (ideal for new Final Chapter / event quests not yet in Atlas). Immediately enables
@@ -643,6 +682,10 @@ def register_party(
     from . import fact_check
 
     cleaned = [str(x or "").strip() for x in (party or [])][:6]
+    if not any(cleaned):
+        raise ValueError("register_party requires the actual party")
+    global _active_quest
+    _active_quest = quest_name
     set_active_party(cleaned)
 
     def _resolve_cls(name: str) -> str | None:
@@ -671,6 +714,7 @@ def register_party(
             "party": cleaned,
             "class_check": class_check,
             "synergy_check": synergy_check,
+            "team_synergies": team_synergy.lookup(quest_name, cleaned),
             "identity_warnings": identity_warnings,
         },
         ensure_ascii=False,
@@ -870,7 +914,8 @@ def prepare_battle(
         if not found:
             unknown.append(mystic_code)
     _brief = atlas.battle_brief(quest_id, phase, members, equipped, mc)
-    set_active_party([str(p or "").strip() for p in party])
+    if not _active_quest:
+        set_active_party([str(p or "").strip() for p in party])
     yours = [f"#{m['collectionNo']} {m['name']}: {memory.format_entry(e)}"
              for m in members if (e := memory.owned(m["collectionNo"]))]
     if yours:
@@ -905,6 +950,7 @@ def estimate_np_damage(
     ratio: float = 1.0,
     enemy_hp: int | None = None,
     support: bool = False,
+    quest_name: str = "",
 ) -> str:
     """Estimate one NP's damage before spending resources: is this NP alone enough for the bar?
     Buffs are percentages summed from everything active (30 = +30%): atk_up (ATK up), card_up
@@ -919,9 +965,16 @@ def estimate_np_damage(
     support=True for a friend's support: the roster describes the user's own copy, so it is not
     used; give level, np_level and extra_atk (2000 for gold Fou, plus the CE's ATK) from the
     support list instead."""
+    cases = team_synergy.lookup(quest_name or _active_quest, _active_party)
+    caveat = ""
+    if cases:
+        hit = cases[0]["observation"]
+        caveat = (f"\n另有待核实的队伍连携「{cases[0]['name']}」，截图第 {hit['turn']} 回合"
+                  f"红卡暴击 {hit['damage']:,}。不计入宝具伤害或校准倍率，不能当作保底伤害。"
+                  "请用 lookup_team_synergy 核实发牌、星、增益和生存条件。")
     matches = atlas.find_servants(servant, limit=1)
     if not matches:
-        return f"no servant matches {servant!r}"
+        return f"no servant matches {servant!r}" + caveat
     s = matches[0]
     mine = {} if support else memory.owned(s["collectionNo"]) or {}
     lvl = level or mine.get("level") or s["lvMax"]
@@ -934,7 +987,7 @@ def estimate_np_damage(
         r = atlas.np_damage(s, npl, lvl, overcharge, enemy_class, enemy_attribute, atk_up, card_up, np_up,
                             def_down, power_up, special, extra_atk, atk_down, mine.get("np_version"), ratio)
     except ValueError as e:
-        return str(e)
+        return str(e) + caveat
     text = (f"#{s['collectionNo']} {s['name']} Lv{lvl} NP{npl} OC{overcharge}: {r['np']} "
             f"[{r['card']}, {r['hits']} hits, {r['np_percent']:g}%]\n"
             f"damage {r['min']:,} to {r['max']:,} (avg {r['avg']:,})"
@@ -949,7 +1002,7 @@ def estimate_np_damage(
                    else "kills only on a good roll" if r["max"] >= enemy_hp
                    else f"leaves {enemy_hp - r['max']:,}+ HP")
         text += f"\nvs {enemy_hp:,} HP: {verdict}"
-    return text
+    return text + caveat
 
 
 def _extra_atk(mine: dict) -> tuple[int, str]:
@@ -999,12 +1052,8 @@ def mark_note_verified(topic: str) -> str:
 
 
 def _command_error(command: str) -> str | None:
-    """FGA reads ',' as the next turn of the same wave and only ',#,' as the next wave, so a
-    3-wave plan written "a4,b5,c6" leaves waves 2 and 3 with no orders (FGA just plays cards)."""
-    if "," in command and ",#," not in command:
-        return (f"skill command {command!r} has turns but no wave marks: FGA starts the next wave only at ',#,' "
-                f"(',' is another turn in the same wave). One turn per wave: {command.replace(',', ',#,')!r}")
-    return None
+    from .plan_check import issue
+    return issue(command)
 
 
 @mcp.tool()
@@ -1408,47 +1457,189 @@ def record_support_template(servant: str, level: int, skills: list[int], np_leve
 
 
 @mcp.tool()
+def record_support_refresh_button(x: int, y: int, w: int, h: int,
+                                  threshold: float = 0.86) -> str:
+    """One-time index for the refresh button on the current support-list screen."""
+    from . import support_index, template_index
+    image = device().screenshot()
+    t = template_index.record("screen", support_index.REFRESH_BUTTON_TEMPLATE, image,
+                              x, y, w, h, threshold=threshold,
+                              tags=["support", "refresh"])
+    return json.dumps({"ok": True, **t}, ensure_ascii=False)
+
+
+@mcp.tool()
+def record_support_refresh_confirm_button(x: int, y: int, w: int, h: int,
+                                          threshold: float = 0.86) -> str:
+    """One-time index for the affirmative button in the refresh confirmation dialog."""
+    from . import support_index, template_index
+    image = device().screenshot()
+    t = template_index.record("screen", support_index.REFRESH_CONFIRM_BUTTON_TEMPLATE, image,
+                              x, y, w, h, threshold=threshold,
+                              tags=["support", "refresh", "confirm", "yes"])
+    return json.dumps({"ok": True, **t}, ensure_ascii=False)
+
+
+@mcp.tool()
+def refresh_support() -> list:
+    """Refresh the support list through learned refresh and confirmation templates.
+
+    The first run records the visible refresh button. If the game opens a confirmation
+    dialog, record the affirmative button once and call confirm_support_refresh.
+    """
+    global _support_refresh_confirmation_pending
+    from . import support_index
+    screen = bridge().call("screen")["screen"]
+    if screen != "support":
+        return _view({"support_refresh": "not_on_support_screen", "screen": screen})
+    image = device().screenshot()
+    match = support_index.refresh_button_match(image)
+    if not match.get("found"):
+        return _view({"support_refresh": "learning_required", "refresh_button": match,
+                      "next": ("Call record_support_refresh_button(x,y,w,h) after reading "
+                               "the button crop. Do not use filter or sort instead.")})
+    x, y = match["center"]
+    device().tap(int(x), int(y))
+    _support_refresh_confirmation_pending = True
+    time.sleep(1.0)
+    confirm = support_index.refresh_confirm_match(device().screenshot())
+    if not confirm.get("found"):
+        return _view({"support_refresh": "confirmation_learning_required",
+                      "refresh_button": {"center": [int(x), int(y)],
+                                         "score": match.get("score"),
+                                         "template_id": match.get("id")},
+                      "confirm_button": confirm,
+                      "next": ("Read the confirmation dialog and call "
+                               "record_support_refresh_confirm_button(x,y,w,h) once, "
+                               "then call confirm_support_refresh.")})
+    cx, cy = confirm["center"]
+    device().tap(int(cx), int(cy))
+    _support_refresh_confirmation_pending = False
+    time.sleep(2.0)
+    return _view({"support_refresh": "clicked", "refresh_button": {
+        "center": [int(x), int(y)], "score": match.get("score"),
+        "template_id": match.get("id")}, "confirm_button": {
+        "center": [int(cx), int(cy)], "score": confirm.get("score"),
+        "template_id": confirm.get("id")}})
+
+
+@mcp.tool()
+def confirm_support_refresh() -> list:
+    """Confirm a support-list refresh through the learned affirmative button template."""
+    global _support_refresh_confirmation_pending
+    from . import support_index
+    match = support_index.refresh_confirm_match(device().screenshot())
+    if not match.get("found"):
+        return _view({"support_refresh": "confirmation_learning_required",
+                      "confirm_button": match,
+                      "next": ("Call record_support_refresh_confirm_button(x,y,w,h) after "
+                               "reading the affirmative button, then retry.")})
+    x, y = match["center"]
+    device().tap(int(x), int(y))
+    _support_refresh_confirmation_pending = False
+    time.sleep(2.0)
+    return _view({"support_refresh": "confirmed", "confirm_button": {
+        "center": [int(x), int(y)], "score": match.get("score"),
+        "template_id": match.get("id")}})
+
+def _ensure_support_class_tab(cls: str, attempts: int = 2) -> bool:
+    """Select and verify the requested support class before scanning or refreshing."""
+    from . import support_index
+    for _ in range(max(1, int(attempts))):
+        image = device().screenshot()
+        height, width = image.shape[:2]
+        if support_index.tab_tile_selected(image, cls):
+            return True
+        device().tap(*support_index.tab_center(cls, width, height))
+        time.sleep(0.8)
+    return support_index.tab_tile_selected(device().screenshot(), cls)
+
+
+@mcp.tool()
 def select_support(servant: str, ce: str | None = None, level: int | None = None,
-                   skills: list[int] | None = None, min_np_level: int = 0,
-                   max_scrolls: int = 3, refresh_rounds: int = 0) -> list:
-    """SCRIPT support picker (friend name is NOT a filter): scan the current 职阶 support
-    tab, scroll down and click the first stored row whose servant/CE/level/skills/NP satisfy
-    these criteria. `level` is a MINIMUM level (like min_np_level), not exact equality.
-    Pass criteria from the chosen plan. If it misses, fall back to a normal
-    look + manual pick once and record_support_template so later runs are one call."""
+                    skills: list[int] | None = None, min_np_level: int = 0,
+                    max_scrolls: int = 3, refresh_rounds: int = 1) -> list:
+    """Select an indexed support after entering the correct class tab.
+
+    The class tab is verified before the first scan and again after every refresh.
+    Filter and sort controls are never used as a substitute for refresh.
+    """
+    global _support_refresh_confirmation_pending
     from . import support_index
     screen = bridge().call("screen")["screen"]
     if screen != "support":
         return _view({"support_miss": f"not on the support-select screen (screen={screen})"})
+    if _support_refresh_confirmation_pending:
+        pending_image = device().screenshot()
+        confirm = support_index.refresh_confirm_match(pending_image)
+        if confirm.get("found"):
+            return _view({"support_refresh": "confirmation_pending",
+                          "confirm_button": confirm,
+                          "next": "call confirm_support_refresh before selecting a support"})
+        try:
+            bgo_match = default_registry().classify(pending_image)
+        except Exception:
+            bgo_match = None
+        if bgo_match is not None and bgo_match.screen_id == "grand_duel_support_select":
+            # The user may have confirmed the dialog manually. Resume safely on
+            # a verified support screen and clear the pending marker.
+            _support_refresh_confirmation_pending = False
+        else:
+            return _view({"support_refresh": "confirmation_learning_required",
+                          "confirm_button": confirm,
+                          "next": ("call record_support_refresh_confirm_button(x,y,w,h), then "
+                                   "call confirm_support_refresh before selecting a support")})
     cls = support_index.resolve_class(servant)
     if not cls:
         return _view({"support_miss": f"cannot resolve the servant's class for {servant!r}; "
                        "pass the exact servant name/collection number from roster"})
+    if not _ensure_support_class_tab(cls):
+        return _view({"support_miss": "class tab did not become selected; refusing to scan or refresh "
+                      "the wrong support list", "class_tab": cls})
+
     cand = support_index.candidates(servant, ce, level, skills, min_np_level)
+    refresh_budget = max(0, int(refresh_rounds))
+
+    def _refresh_state():
+        result = refresh_support()
+        if result and isinstance(result[0], str):
+            try:
+                return result, json.loads(result[0])
+            except (TypeError, ValueError):
+                pass
+        return result, {}
+
+    if not cand and refresh_budget > 0:
+        refreshed_result, refreshed_state = _refresh_state()
+        if refreshed_state.get("support_refresh") == "clicked":
+            refresh_budget -= 1
+            if not _ensure_support_class_tab(cls):
+                return _view({"support_miss": "class tab changed after refresh and could not be restored",
+                              "class_tab": cls})
+            cand = support_index.candidates(servant, ce, level, skills, min_np_level)
+        elif refreshed_state.get("support_refresh") in (
+                "learning_required", "confirmation_learning_required"):
+            return refreshed_result
     if not cand:
-        return _view({"support_miss": "no indexed support matches these criteria; pick one "
-                       "manually once, then IMMEDIATELY call record_support_template(...) with "
-                       "that row's servant/CE/level/skills/NP before leaving the support screen. "
-                       "NOTE: If a row says '客将从者' (anonymous guest NPC without a servant name), "
-                       "NEVER guess its name from old notes — call lookup_servant('<宝具名>') using "
-                       "the NP name shown on screen to verify who it really is."})
-    # Auto-pick the top-bar class tab from Atlas class data (scaled to active resolution).
-    probe = device().screenshot()
-    H, W = probe.shape[:2]
-    device().tap(*support_index.tab_center(cls, W, H))
-    time.sleep(1.0)
-    for round_i in range(max(0, refresh_rounds) + 1):
+        return _view({"support_miss": "no indexed support matches these criteria; pick one manually, "
+                      "then call record_support_template(...) with that row before leaving the support "
+                      "screen. If the current list lacks the target, call refresh_support first.",
+                      "criteria": {"servant": servant, "ce": ce, "level": level,
+                                   "skills": skills, "min_np_level": min_np_level},
+                      "next": "pick one manually once; after it is selected call record_support_template(...)"})
+
+    for round_i in range(refresh_budget + 1):
         for attempt in range(max(1, max_scrolls) + 1):
             image = device().screenshot()
-            H, W = image.shape[:2]
+            height, width = image.shape[:2]
             hits = []
             for entry in cand:
-                m = support_index.match(entry, image)
-                if m.get("found"):
-                    hits.append((m.get("score", 0), entry, m))
+                match = support_index.match(entry, image)
+                if match.get("found"):
+                    hits.append((match.get("score", 0), entry, match))
             if hits:
-                score, entry, m = max(hits, key=lambda x: x[0])
-                x, y = m["center"]
+                score, entry, match = max(hits, key=lambda item: item[0])
+                x, y = match["center"]
                 device().tap(x, y)
                 support_index.note_hit(entry["id"])
                 time.sleep(1.0)
@@ -1458,13 +1649,18 @@ def select_support(servant: str, ce: str | None = None, level: int | None = None
                     "np_level": entry.get("np_level"), "friend": entry.get("friend"),
                     "score": score, "center": [x, y], "class_tab": cls}})
             if attempt < max_scrolls:
-                x_mid = round(W * 0.5)
-                device().swipe(x_mid, round(H * 0.815), x_mid, round(H * 0.333), 450)
+                x_mid = round(width * 0.5)
+                device().swipe(x_mid, round(height * 0.815), x_mid, round(height * 0.333), 450)
                 time.sleep(0.7)
-        if round_i < refresh_rounds:
-            device().tap(*support_index.refresh_center(W, H))
-            time.sleep(2.0)
-    return _view({"support_miss": f"scrolled {max_scrolls} times and refreshed {refresh_rounds} times, no matching support found",
+        if round_i < refresh_budget:
+            refreshed_result, refreshed_state = _refresh_state()
+            if refreshed_state.get("support_refresh") != "clicked":
+                return refreshed_result
+            if not _ensure_support_class_tab(cls):
+                return _view({"support_miss": "class tab changed after refresh and could not be restored",
+                              "class_tab": cls})
+    return _view({"support_miss": f"scrolled {max_scrolls} times and refreshed {refresh_rounds} times, "
+                  "no matching support found",
                   "criteria": {"servant": servant, "ce": ce, "level": level,
                                "skills": skills, "min_np_level": min_np_level},
                   "class_tab": cls,
@@ -1495,11 +1691,13 @@ def index_chapters(include_stale: bool = False, include_archived: bool = False) 
 
 @mcp.tool()
 def record_chapter_index(title: str, main_count: int | None = None, free_count: int | None = None,
-                         quests: list[str] | None = None, notes: str = "",
-                         take_screenshot: bool = True) -> str:
+                         quests: list[str] | None = None, notes: str | None = None,
+                         take_screenshot: bool = True, progress: str | None = None,
+                         next_quest: str | None = None, cleared_quests: list[str] | None = None) -> str:
     """Create/update a chapter index record from the current 主线 list screenshot.
     New chapters not known to FGA/Atlas can be stored here; same normalized title reuses
-    the same record (never resets first_seen/quests). Captures the current screenshot."""
+    the same record. Pass only observed progress, next_quest and cleared_quests. Omit
+    unknown totals. An empty next_quest explicitly clears the old marker."""
     from . import knowledge_index
     shot = None
     if take_screenshot:
@@ -1510,7 +1708,8 @@ def record_chapter_index(title: str, main_count: int | None = None, free_count: 
                 shot = buf.tobytes()
         except Exception:
             pass
-    ev = knowledge_index.upsert_chapter(title, main_count, free_count, quests, notes, shot)
+    ev = knowledge_index.upsert_chapter(title, main_count, free_count, quests, notes, shot,
+                                        progress=progress, next_quest=next_quest, cleared_quests=cleared_quests)
     return json.dumps({"ok": True, "id": ev["id"], "title": ev["title"],
                        "seen_count": ev["seen_count"], "quests": len(ev["quests"])}, ensure_ascii=False)
 
@@ -1558,6 +1757,9 @@ def record_flow_index(quest_id: int | str, turn_count: int, skill_command: str,
     flows replace active (no spell > fewer turns > fewer steps); failures/same flow only count.
     Call after a farm run; use index_best_flow(quest_id) before re-exploring."""
     from . import knowledge_index
+    if outcome.lower() == "success":
+        if problem := _command_error(skill_command):
+            return json.dumps({"accepted": False, "reason": problem}, ensure_ascii=False)
     r = knowledge_index.record_flow(quest_id, party, ces, support, mystic_code, skill_command,
                                     turn_count, steps, used_spells, outcome, note)
     return json.dumps(r, ensure_ascii=False)
@@ -1637,10 +1839,9 @@ def lookup_enemy_scripts(shape: str, hp_per_wave: list[int] | None = None,
     hp_per_wave = [wave1_total_hp, wave2_total_hp, ...] (optional). Returns active scripts
     with same shape and similar/lower HP, ranked by shape/HP precision → tier
     (verified>probation>candidate) → Wilson lower bound → EWMA/recent 10 → sample size.
-    Each row has rank + why_selected; recommended is the top row. Default returns only
-    verified scripts when any exist; if none exist, non-verified candidates are returned as
-    trial_only. Pass include_candidates=true to also allow candidates beside verified
-    (probation remains trial-only when verified exists); false = strictly verified.
+    Each row has rank + why_selected; recommended is the top row. Default prefers verified exact matches.
+    Less specific matches cannot hide exact trials. include_candidates=True also
+    includes candidates beside verified scripts. False filters to verified tier.
     Pass support_available to hard-filter scripts whose support_criteria cannot be satisfied.
     Stale scripts (TTL/valid_until/digest) are skipped by default and listed in stale_skipped;
     include_stale=true returns them annotated but they are never ranked for use."""
@@ -1659,11 +1860,11 @@ def lookup_enemy_scripts(shape: str, hp_per_wave: list[int] | None = None,
                                      "invalidated_reason": r.get("invalidated_reason"),
                                      "last_verified_at": r.get("last_verified_at")}
                                     for r in stale_rows]
-    if rows:
-        out["recommended"] = {"id": rows[0].get("id"), "rank": 1,
-                              "tier": rows[0].get("tier"),
-                              "why_selected": rows[0].get("why_selected")}
-        out["trial_only"] = not any(r.get("tier") == "verified" for r in rows)
+    usable = [row for row in rows if not row.get("stale")]
+    if usable:
+        top = usable[0]
+        out["recommended"] = {k: top.get(k) for k in ("id", "rank", "tier", "why_selected", "trial_only")}
+        out["trial_only"] = top["trial_only"]
     if not rows:
         out["required_after_clear"] = ("新敌阵：lookup 无已通过脚本。若本次通关，runner 会从"
                                        "本轮手动轨迹自动提炼 candidate（tier=candidate；lookup 会按 verified 优先排序，"
@@ -1687,6 +1888,9 @@ def save_enemy_script(name: str, shape: str, hp_per_wave: list[int] | None, part
     friend name); skill_command the FGA whole-battle command; wave_actions optional
     BBC-style per-wave skill/NP/card plan; prediction fields are compared after the run."""
     from . import enemy_index
+    from .plan_check import issue
+    if problem := issue(skill_command, shape=shape, hp=hp_per_wave):
+        return json.dumps({"ok": False, "error": problem}, ensure_ascii=False)
     s = enemy_index.save_script(name, shape, hp_per_wave, party, ces, skill_command,
                                 support_criteria, mystic_code, wave_actions, predicted_turns,
                                 predicted_damage_margin, notes)
@@ -1716,6 +1920,7 @@ def record_enemy_script_result(script_id: str, success: bool, actual_turns: int 
                                   failure=failure)
     return json.dumps({"ok": True, "id": script_id, "success": s.get("success", 0),
                        "fail": s.get("fail", 0), "active": s.get("active", False),
+                       "budget_aborts": s.get("budget_aborts", 0),
                        "tier": s.get("tier"), "last_result": s.get("last_result"),
                        "last_failure": s.get("last_failure")}, ensure_ascii=False)
 
@@ -1782,6 +1987,16 @@ def execute_enemy_script(script_id: str) -> list:
     if not script:
         return _view({"enemy_script_execution": {"success": False, "script_id": script_id,
                                                   "error": "unknown enemy script id"}})
+    if not enemy_index.is_usable(script) or not str(script.get("skill_command") or "").strip():
+        return _view({"enemy_script_execution": {"success": False, "script_id": script_id,
+                                                 "error": "inactive script or missing skill_command"}})
+    from .plan_check import issue
+    from .script_selector import _party_owned_stats
+    problem = issue(script["skill_command"], shape=script.get("shape"), hp=script.get("hp_per_wave"))
+    if not _party_owned_stats(script.get("party") or [])["ready"]:
+        problem = "Box 或队伍未核实"
+    if problem:
+        return _view({"enemy_script_execution": {"success": False, "script_id": script_id, "error": problem}})
     screen = bridge().call("screen")["screen"]
     if screen != "battle":
         return _view({"enemy_script_execution": {
@@ -1880,20 +2095,33 @@ def _state_of(result: list) -> dict:
 def execute_turn_script(script_id: str) -> list:
     """TRIAL replay a recorded turn_script: per-turn act + cards/nps (candidate or verified).
     Must start on the battle screen. Executes recorded actions in order and records the
-    outcome. Lookup does not return candidates; this tool is the explicit trial path."""
+    outcome. Use only after verifying the party and current battle conditions."""
     from . import enemy_index
     script = enemy_index.get(script_id)
     if not script:
         return _view({"turn_script_execution": {"success": False, "script_id": script_id,
                                                 "error": "unknown enemy script id"}})
+    if not enemy_index.is_usable(script):
+        return _view({"turn_script_execution": {"success": False, "script_id": script_id,
+                                                "error": "inactive or quarantined script"}})
     turn_script = script.get("turn_script") or []
     if not turn_script:
         return _view({"turn_script_execution": {"success": False, "script_id": script_id,
                                                 "error": "script has no turn_script"}})
+    from .script_selector import _party_owned_stats
+    from .plan_check import issue
+    shape = script.get("shape")
+    waves = max((int(t.get("wave") or 0) for t in turn_script), default=0)
+    if (not _party_owned_stats(script.get("party") or [])["ready"]
+            or not shape or shape == "*" or len(shape.split("-")) != waves
+            or len(script.get("hp_per_wave") or []) != waves
+            or any(t.get("act") and issue(t["act"], waves=1) for t in turn_script)):
+        return _view({"turn_script_execution": {"success": False, "script_id": script_id,
+                                                "error": "未核实 Box、命令、波次或血量，拒绝回放"}})
     if bridge().call("screen")["screen"] != "battle":
         return _view({"turn_script_execution": {"success": False, "script_id": script_id,
                                                 "error": "must start on the battle screen"}})
-    state: dict = {}
+    state: dict = {"battle": bridge().call("battle").get("battle")}
     executed = 0
     for idx, turn in enumerate(turn_script):
         battle = state.get("battle") if isinstance(state.get("battle"), dict) else None
@@ -1922,7 +2150,8 @@ def execute_turn_script(script_id: str) -> list:
                     "error": f"could not open cards on turn {idx + 1}: screen={state.get('screen')}"}})
             state = _state_of(play_cards(cards, nps, int(turn.get("cards_before_np") or 0)))
         executed = idx + 1
-        if state.get("screen") in ("menu", "repeat", "ap_refill"):
+        if state.get("screen") == "repeat" or (
+                state.get("screen") in ("menu", "ap_refill") and state.get("saw_result") is True):
             updated = enemy_index.record_result(
                 script_id, True, executed, note=f"turn_script played {executed} turns")
             return _view({"screen": state.get("screen"), "turn_script_execution": {
@@ -1990,6 +2219,9 @@ Request from the playing agent:
 Current state: {state}
 Current goal: {goal}
 
+Check team roles, skill-count triggers, enemy charge and survival first. Distinguish
+observed critical hits from guaranteed NP damage. Branch on the actual hand, remaining
+buff durations and crit chance. Never infer a turn sequence from a screenshot.
 Produce a plan the playing agent can follow:
 - Per HP bar / wave: which NPs, which skills (FGA notation: a b c / d e f / g h i, ally target
   digit after, j k l master skills, t1-t3 enemy target, x<front><back> order change), and what
@@ -2003,22 +2235,60 @@ Keep it under 400 words. Plain text."""
 
 
 @mcp.tool()
-def plan_battle(request: str) -> str:
+def lookup_team_synergy(quest_name: str, party: list[str] | None = None,
+                        skills_used: int | None = None, planned_skills: int = 0,
+                        enemy_charge: int | None = None, enemy_np_up: bool | None = None,
+                        cards: list[dict] | None = None, crit_ready: bool | None = None,
+                        buffs_ready: bool | None = None) -> str:
+    """Check a conditional team plan. Pass current frontline in order, this turn's
+    combined master + servant skill count, charge, NP buff, open_cards rows and
+    observed star/crit and buff readiness. Omit unknown observations."""
+    cases = team_synergy.lookup(quest_name, party if party is not None else _active_party)
+    for case in cases:
+        case["decision"] = team_synergy.evaluate(
+            case, skills_used=skills_used, planned_skills=planned_skills,
+            enemy_charge=enemy_charge, enemy_np_up=enemy_np_up, cards=cards,
+            crit_ready=crit_ready, buffs_ready=buffs_ready)
+    return json.dumps({"count": len(cases), "synergies": cases}, ensure_ascii=False)
+
+
+@mcp.tool()
+def rehearse_team_turn(quest_name: str, party: list[str], trace: list[dict],
+                       turn: int, cards: list[dict]) -> str:
+    """Read-only rehearsal of supplied actions, never taps. Supply all turns from
+    1 through the observed hit: turn, act (incl targets), ordered cards (servant_name,
+    type), nps, cards_before_np. Pass current open_cards rows separately as cards."""
+    cases = team_synergy.lookup(quest_name, party)
+    if len(cases) != 1:
+        raise ValueError("Need a single matching synergy case")
+    return json.dumps(team_synergy.replay_turn(cases[0], trace, turn, cards), ensure_ascii=False)
+
+
+@mcp.tool()
+def plan_battle(request: str, quest_name: str = "", skills_used: int | None = None,
+                enemy_charge: int | None = None, enemy_np_up: bool | None = None) -> str:
     """Ask a fresh battle planner (isolated read-only reasoning context) for a plan per HP bar.
     Works with both the configured OpenAI-compatible LLM API (preferring ``planner_model`` if
     set in Settings) on Windows/standalone AND the ``claude`` CLI on Linux. Use before a hard
     main-story/boss fight or after a bar break."""
-    from . import llm_settings, strategy_index
+    from . import attempts, llm_settings, strategy_index
+    attempts.require_model()
 
     state = bridge().call("peek_screen")
     if state["screen"] == "battle":
         state["battle"] = bridge().call("battle")["battle"]
-    guides = strategy_index.lookup_guide(query=request, limit=2)
+    chapters = index_chapters()
+    query = quest_name or _active_quest or request
+    team_plan = lookup_team_synergy(query, skills_used=skills_used, enemy_charge=enemy_charge,
+                                    enemy_np_up=enemy_np_up)
+    guides = strategy_index.lookup_guide(query=query, limit=2)
     guide_text = json.dumps(guides, ensure_ascii=False) if guides else "none"
     brief_text = (_brief or "")[:6000]
     prompt = (
         PLANNER_PROMPT.format(request=request, state=json.dumps(state, ensure_ascii=False),
                               goal=memory.goal() or "none")
+        + f"\n\nChapter progress (historical, check screen): {chapters[:3000]}"
+        + f"\n\nConditional team observations and constraints: {team_plan}"
         + (f"\n\nLoaded battle brief:\n{brief_text}" if brief_text else "")
         + (f"\n\nStored quest guides:\n{guide_text}" if guides else "")
     )
@@ -2042,10 +2312,12 @@ def plan_battle(request: str) -> str:
         except Exception as exc:
             return f"planner API call failed: {type(exc).__name__}: {exc}"
     try:
-        result = subprocess.run(
-            ["claude", "-p", prompt, "--tools", "", "--mcp-config", str(PROJECT / "planner.mcp.json"),
-             "--strict-mcp-config", "--allowedTools", "mcp__fgo-plan__*", "--output-format", "json"],
-            capture_output=True, text=True, timeout=1200, cwd=PROJECT)
+        with attempts.request({"model": "claude-cli"}, "planner_cli") as meter:
+            result = subprocess.run(
+                ["claude", "-p", prompt, "--tools", "", "--mcp-config", str(PROJECT / "planner.mcp.json"),
+                 "--strict-mcp-config", "--allowedTools", "mcp__fgo-plan__*", "--output-format", "json"],
+                capture_output=True, text=True, timeout=1200, cwd=PROJECT)
+            meter.update(ok=result.returncode == 0)
     except FileNotFoundError:
         return "planner unavailable: configure base_url/model in 模型 API 设置 (or install claude CLI)."
     except subprocess.TimeoutExpired:
@@ -2061,7 +2333,7 @@ def plan_battle(request: str) -> str:
 
 @mcp.tool()
 def select_quest_script(
-    quest_id: int | None = None,
+    quest_id: int | str | None = None,
     quest_name: str | None = None,
     shape: str | None = None,
     hp_per_wave: list[int] | None = None,
@@ -2081,8 +2353,6 @@ def select_quest_script(
         support_available=support_available,
         include_candidates=include_candidates,
     )
-    if isinstance(res, dict) and res.get("party"):
-        set_active_party(list(res.get("party") or []))
     return json.dumps(res, ensure_ascii=False)
 
 
@@ -2131,9 +2401,9 @@ def update_and_optimize_script(
     strictly inferior script for the same formation (no spells > native FGA farm_command >
     fewer turns > fewer steps), and sync the best quest flow when ``quest_id`` is provided."""
     from . import enemy_index, knowledge_index
-    if skill_command:
-        if err := _command_error(skill_command):
-            return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+    from .plan_check import issue
+    if err := issue(skill_command, shape=shape, hp=hp_per_wave):
+        return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
     res = enemy_index.optimize_or_update(
         name=name,
         shape=shape,
@@ -2216,7 +2486,8 @@ def lookup_quest_guide(quest_id: int | None = None, query: str | None = None, li
     recommended counters, calibration ratios, turn notes)."""
     from . import strategy_index
     rows = strategy_index.lookup_guide(quest_id=quest_id, query=query, limit=limit)
-    return json.dumps({"count": len(rows), "guides": rows}, ensure_ascii=False)
+    return json.dumps({"count": len(rows), "guides": rows,
+                       "team_synergies": team_synergy.lookup(query or "")}, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -2330,6 +2601,7 @@ def run_planner() -> None:
     planner = MCPServer("fgo-plan", instructions="Read-only tools for planning FGO battles. You cannot act in the game.")
     for tool in (look, zoom, battle_brief, prepare_battle, find_quest, roster, find_owned, account_summary, inventory, list_ces, read_notes,
                  lookup_servant, lookup_ce, lookup_mystic_code, lookup_command_code, estimate_np_damage,
-                 lookup_quest_guide, select_quest_script, select_formation_script, plan_upgrade_farming):
+                 index_chapters, lookup_team_synergy, rehearse_team_turn, lookup_quest_guide,
+                 select_quest_script, select_formation_script, plan_upgrade_farming):
         planner.tool()(tool)
     planner.run("stdio")
